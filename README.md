@@ -266,6 +266,10 @@ That binary is a development aid for testing the logic, not the product.
 
 ## Limitations and caveats
 
+- **CPU:** Rattle compiles for x86-64-v3, so the binary needs AVX2 and BMI2. On a
+  CPU without them (for example a VM with QEMU's default CPU model) it dies with
+  an illegal-instruction fault at start. Give the VM the host's CPU model.
+
 - **No proofs are checked.** rattcp is built with `--unproved` (Bazel:
   `proved = False`), so none of Rattle's verification guarantees apply to it.
   Rattle's own README says it makes no guarantees for such builds and that even
@@ -291,6 +295,14 @@ That binary is a development aid for testing the logic, not the product.
 - No IPv4/IPv6 forcing option, no CPU affinity, no multicast, no JSON output.
 - Numbers are only as good as the machine running them: a dev build, a busy
   CPU or a small window will cap throughput well below line rate.
+
+## Diagnosis (design only)
+
+[docs/diagnosis-design.md](docs/diagnosis-design.md) is a design study for a
+`--diagnose` mode: attributing throughput to window, buffer, application or
+network limits from `TCP_INFO`, checking loss against the Mathis/PFTK/CUBIC
+models, and detecting policer-like and shaper-like rate limits with stepped UDP
+probes. None of it is implemented.
 
 ## License
 
