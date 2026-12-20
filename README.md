@@ -11,15 +11,19 @@ streams in either direction, then shows both sides' results.
 
 ## Status
 
-Rattle was released on 2026-12-17 and its compiler takes hours to bootstrap.
-What has been checked so far:
+Built and tested with the Rattle compiler bootstrapped from
+[anthropics/rattle](https://github.com/anthropics/rattle) commit `3237c14`
+(`build/rattle` SHA-256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`).
+The source compiled unchanged.
 
-- **Logic, end to end:** the same source, built with plain `rustc` against a small
-  system-call shim (`tools/rustcheck`), passes loopback tests of TCP and UDP in both
-  directions, parallel streams, the window, MSS, TOS and congestion options, rate
-  limits, Ctrl-C, malformed requests and a server that dies mid-test.
-- **Rattle build:** not yet compiled by the Rattle compiler. Until it is, expect
-  compile errors where the Rust dialect differs from Rust.
+Checked on loopback with the Rattle-built binary: TCP and UDP in both directions,
+parallel streams, IPv6, the window, MSS, congestion and rate options (confirmed with
+`ss -tin`), the live dashboard, Ctrl-C (exit 130), malformed requests and bad
+arguments. It has not been run across a real network link yet.
+
+The build uses `--unproved`: no proofs are checked, so none of Rattle's guarantees
+apply. `tools/rustcheck` builds the same source with plain `rustc` against a small
+system-call shim, as a second check that needs no Rattle toolchain.
 
 ## Features
 
@@ -58,7 +62,53 @@ rattcp --plain server.example | tee run.log
 
 ## Sample output
 
-<!-- SAMPLE -->
+Plain output (`--plain`, or when stdout is not a terminal), 4 streams reversed with a 1 MiB window on loopback:
+
+```
+$ rattcp -T 2 -r -N4 -w 1m 127.0.0.1
+rattcp 0.1.0: TCP RX from 127.0.0.1:5241: buflen 64.00 KB, window 1.00 MB (sndbuf 2.00 MB, rcvbuf 2.00 MB), 4 streams, mss 32768
+11134.4375 MB /   1.00 sec = 93323.9460 Mbps     0 retrans
+11016.3125 MB /   1.00 sec = 92540.8993 Mbps     0 retrans
+22150.7500 MB /   2.00 sec = 92932.8611 Mbps 391 %TX 282 %RX 0 retrans 0.02 msRTT
+```
+
+UDP at 200 Mbit/s:
+
+```
+$ rattcp -T 2 -u -R 200m 127.0.0.1
+rattcp 0.1.0: UDP TX to 127.0.0.1:5241: buflen 1.17 KB, window default (sndbuf 208.00 KB, rcvbuf 208.00 KB), 1 stream, rate limit 200.00 Mbps
+   23.8667 MB /   1.00 sec =  199.9910 Mbps     0 /  20855 ~drop/pkt  0.00 ~%loss
+   23.8129 MB /   1.00 sec =  199.7310 Mbps     0 /  20808 ~drop/pkt  0.00 ~%loss
+   47.6795 MB /   2.00 sec =  200.0057 Mbps 21 %TX 14 %RX 0 / 41663 drop/pkt 0.00 %loss 0.074 msJitter
+```
+
+The live dashboard (`rattcp -T 3 -N 2 -w 1m 127.0.0.1` in a 90x24 terminal, final frame):
+
+```
+╭─ rattcp 0.1.0 ─ TCP TX → 127.0.0.1:5241 ────────────────────────────────────── ● done ─╮
+│ buf 64.00 KB  win 1.00 MB → snd 2.00 MB rcv 2.00 MB  mss 65483  rate unlimited  stream │
+│ ▕███████████████████████████████████████████████████████▏ 100%  3.0s / 3.0s  0.0s left │
+├─ throughput ───────────────────────────────────────────────────────────────────────────┤
+│  █ █ █▀▀   █▀█ █▀█  Gbps                                            avg    46.90 Gbps  │
+│  ▀▀█ █▀█   ▀▀█ █ █                                                  peak   51.01 Gbps  │
+│    ▀ ▀▀▀ ▀ ▀▀▀ ▀▀▀                                                  low    44.71 Gbps  │
+│   51.0G ┤                                                              ▁▃▁ ▁  ▂▃▂ ▅██  │
+│         │                                                              ██████████████  │
+│         │                                                              ██████████████  │
+│         │                                                              ██████████████  │
+│   25.5G ┤                                                              ██████████████  │
+│         │                                                              ██████████████  │
+│         │                                                              ██████████████  │
+│       0 ┤                                                              ██████████████  │
+├─ streams ──────────────────────────────────────────────────────────────────────────────┤
+│   #         rate share                                 bytes retrans   cwnd       rtt  │
+│   0   24.39 Gbps ██████████████░░░░░░░░░░░░░  52%    8.52 GB       0     33     24 us  │
+│   1   22.51 Gbps █████████████░░░░░░░░░░░░░░  48%    7.86 GB       0     33     29 us  │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│ total 16.37 GB   retrans 0   rtt 26 us   cwnd 66   cpu 196%                            │
+│ remote RX   16.37 GB   46.93 Gbps   cpu 141%   retrans 0                               │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
+```
 
 ## Options
 
