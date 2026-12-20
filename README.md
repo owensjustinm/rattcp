@@ -28,9 +28,8 @@ arithmetic on synthetic traffic (`--selftest-diag`, 19 checks); on loopback
 `tools/diagtest` (48 of 48 runs across 16 cases gave an accepted verdict on the last full pass, after two rules were added for cases that failed earlier passes). The BBR case and IPv6 diagnosis are untested.
 
 **One real-network check (2026-12-20).** rattcp runs in the ThousandEyes
-containers of five Cisco C8000V routers in a lab (see
-[thousandeyes-nuttcp-kit](https://example.invalid/internal/thousandeyes-nuttcp-kit)),
-and ordinary tests pass between all of them. Those routers report
+containers of five Cisco C8000V routers in a lab (deployed with a separate,
+private kit), and ordinary tests pass between all of them. Those routers report
 `The current throughput level is 20000 kb/s`: the platform shapes traffic to
 20 Mbit/s. Two `--diagnose` runs between different router pairs, made before
 that setting was looked up, both answered *rate-limited queue (shaper-like, or a
@@ -38,7 +37,10 @@ slower link), high confidence*, at 18.16 and 18.17 Mbit/s of IP packets with
 about 223 ms of queue (roughly 495 kB). The difference from 20 Mbit/s is
 plausibly the encapsulation the routers add on that path, which the shaper counts
 and the endpoints cannot see; that explanation is an inference, not something
-measured. One known shaper is one data point: the thresholds were tuned on the
+measured. With the platform level then raised to 250 Mbit/s, the same run
+answered *inconclusive*: delivered rate hovered around 180 Mbit/s, varied 11%
+between windows, and loss did not match a limiter that drops exactly the excess,
+so the tool declined to name a cause. One known shaper is one data point: the thresholds were tuned on the
 namespace test bed, and **no real policer, wireless link or WAN has been
 tested**, so treat other verdicts as unvalidated until compared with a known
 configuration.
@@ -509,10 +511,10 @@ estimates jitter from the send times, RFC 3550-style.
 
 You need Rattle's compiler and compiled standard library, on x86-64 Linux. Either:
 
-- **Prebuilt:** download the archive from the
-  [rattle-toolchain](https://example.invalid/internal/rattle-toolchain)
-  release, extract it, and point `RATTLE_HOME` at the extracted folder. Nothing
-  else is needed.
+- **Prebuilt:** any archive laid out like a Rattle checkout's `rattle/` folder
+  (`build/rattle` plus `bazel-bin/library/<crate>/`). Extract it and point
+  `RATTLE_HOME` at the folder. Anthropic publishes no binaries, so this means
+  one you or someone you trust built.
 - **From source:** follow <https://github.com/anthropics/rattle> ("Building from
   source"). The bootstrap took 2 h 44 min here; upstream quotes four to six hours
   on 12 cores. You also need [Bazelisk](https://bazel.build/install/bazelisk)

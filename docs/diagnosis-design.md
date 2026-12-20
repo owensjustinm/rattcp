@@ -564,8 +564,8 @@ the app-limited bit are not read, because no test uses them.
 - socket(7): https://man7.org/linux/man-pages/man7/socket.7.html
 
 **Local files read**
-- ~/rattcp/src/sys.rs, ~/rattcp/src/model.rs, ~/rattcp/src/proto.rs, ~/rattcp/src/worker.rs, ~/rattcp/src/monitor.rs, ~/rattcp/README.md, ~/rattcp/BUILD.bazel, ~/rattcp/build.sh
-- ~/work/rattle-src/upstream/skills/rattle/SKILL.md and ~/work/rattle-src/upstream/skills/rattle/references/lemmas.md
-- ~/work/rattle-src/upstream/rattle/docs/GUIDE.md, REFERENCE.md, THREAT_MODEL.md, THREAT_MODEL_DETAILS.md (searched, not read whole)
-- ~/work/rattle-src/upstream/rattle/library/core/src/num.rt, num/unsigned/roots.rt, num/elementary/, and ~/work/rattle-src/upstream/rattle/library/std/src/os/linux.rt
+- src/sys.rs, src/model.rs, src/proto.rs, src/worker.rs, src/monitor.rs, README.md, BUILD.bazel, build.sh
+- rattle checkout: skills/rattle/SKILL.md and rattle checkout: skills/rattle/references/lemmas.md
+- rattle checkout: rattle/docs/GUIDE.md, REFERENCE.md, THREAT_MODEL.md, THREAT_MODEL_DETAILS.md (searched, not read whole)
+- rattle checkout: rattle/library/core/src/num.rt, num/unsigned/roots.rt, num/elementary/, and rattle checkout: rattle/library/std/src/os/linux.rt
 - /usr/include/linux/tcp.h, /usr/include/linux/inet_diag.h
