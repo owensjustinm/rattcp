@@ -71,9 +71,9 @@ rattcp --plain server.example | tee run.log
 | `-r` | `--receive` | | | Reverse: server sends, client receives. |
 | `-u` | `--udp` | | | Use UDP instead of TCP. |
 | `-w` | `--window` | SIZE | system default | SO_SNDBUF and SO_RCVBUF, at most `1g`. |
-| `-l` | `--buflen` | SIZE | 65536 TCP, 1200 UDP | Bytes per write, or per datagram. UDP 20..=65507, TCP 1..=16 MiB. |
+| `-l` | `--buflen` | SIZE | 65536 TCP, 1200 UDP | Bytes per write, or per datagram. UDP 20..=65507, TCP 1..=16 MiB; `-l` × `-N` at most 256 MiB. |
 | `-T` | `--time` | SECS | 10 | Test duration, 0.1..=86400. |
-| `-i` | `--interval` | SECS | 1 | Report interval, at least 0.1. |
+| `-i` | `--interval` | SECS | 1 | Report interval, at least 0.1. Sampling ticks (at most 0.2 s) divide it evenly. |
 | `-N` | `--streams` | N | 1 | Parallel streams, 1..=64. |
 | `-R` | `--rate` | RATE | unlimited TCP, `1m` UDP | Per-stream rate limit in bits/s. `0` is unlimited. |
 | `-p` | `--port` | PORT | 5101 | Data port. The server's own data port is the one used. |
@@ -93,6 +93,11 @@ value attached or separate (`-w4m`, `-w 4m`); long options take `--window=4m` or
 `--window 4m`. Flags may be bundled (`-ru`). `--` ends the options. In server
 mode, only the ports, `-1` and the output flags matter; other test options are
 checked but ignored.
+
+Times and averages cover the test's active span: from the first stream's first
+data to the last stream's last data (last write, end of stream, or last datagram
+received), so connection setup and the UDP handshake are not counted. The client
+gives up on a connection after 10 s; Ctrl-C during setup exits with status 130.
 
 ## Compared with nuttcp
 
@@ -139,7 +144,9 @@ server: RESULT bytes=.. secs=.. cpu=.. retrans=.. pkts=.. lost=.. ooo=.. jitter=
 
 `dir` is from the client's point of view (`tx`: client sends). `win=0`,
 `rate=0`, `tos=0`, `mss=0` and `cong=-` mean "leave as is" / unlimited.
-`RESULT` fields that are missing read as 0.
+The server refuses `len` × `streams` above 256 MiB, and drops a client whose
+request line has not arrived in full within 10 s. `RESULT` `secs` is the
+server's active span (see above); fields that are missing read as 0.
 
 ### UDP datagram header
 
@@ -153,6 +160,13 @@ Every UDP datagram starts with a 20-byte header; the rest of the datagram
 | 2 | 2 | zero |
 | 4 | 8 | sequence number (u64, big-endian) |
 | 12 | 8 | send time in microseconds (u64, big-endian) |
+
+Kinds: 0 data, 1 FIN (sent 5 times at the end; its sequence field is the number
+of data datagrams sent), 2 HELLO. For `-u -r`, the client sends three rounds of
+one HELLO per stream, 10 ms apart, from each stream's socket; the server sends
+each stream to the address its HELLO came from. The server takes HELLOs and
+data only from the control connection's IP address, and ignores, for loss, a FIN
+count more than 1,000,000 past the highest sequence number seen.
 
 The receiver counts loss and reordering from the sequence numbers and
 estimates jitter from the send times, RFC 3550-style.
@@ -215,6 +229,9 @@ That binary is a development aid for testing the logic, not the product.
   wrappers outside those wrappers' contracts, which only an unproved build
   permits. They are best-effort: if the kernel refuses one, the test runs
   without it. They may stop working with a future Rattle.
+- **Host names** are resolved by Rattle's own resolver: `/etc/hosts`, then the servers
+  in `/etc/resolv.conf`, IPv4 answers first. It does not read `nsswitch.conf`, so
+  mDNS or LDAP names don't resolve. Give an address to force a family.
 - **Not wire-compatible with nuttcp** (or iperf).
 - No IPv4/IPv6 forcing option, no CPU affinity, no multicast, no JSON output.
 - Numbers are only as good as the machine running them: a dev build, a busy

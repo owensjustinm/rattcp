@@ -1,5 +1,9 @@
 //! Watches a running test: samples the shared counters on a timer, and shows them
 //! either as a live dashboard or as one line per interval.
+//!
+//! The test's elapsed time is its active span: from the first stream's first data
+//! to the last stream's last data (or now, while any stream runs), taken from the
+//! streams' own timestamps rather than from the sampling ticks.
 
 use std::signal::Signals;
 use std::sync::Arc;
@@ -74,8 +78,10 @@ impl Ui {
 
 /// Turns the counters into rates. It remembers the last sample of each stream.
 pub struct Sampler {
+    /// The shared clock's start (`Shared::epoch`).
     start: Instant,
     cpu_start: u64,
+    /// `start`-relative clock time of the last tick that advanced the rates.
     last_time: f64,
     last_total: u64,
     last_bytes: Vec<u64>,
@@ -83,8 +89,11 @@ pub struct Sampler {
     history: Vec<f64>,
     peak: f64,
     low: f64,
-    /// When every stream was first seen done. Negative while any still runs.
-    end_time: f64,
+    /// The first data's time in µs since `start`; 0 until a stream has started.
+    begin_us: u64,
+    /// The active span at the last sample, in seconds.
+    elapsed: f64,
+    /// The active span at which the last interval line ended.
     mark_time: f64,
     mark_bytes: u64,
     mark_retrans: u64,
@@ -112,7 +121,8 @@ impl Sampler {
             history: Vec::with_capacity(HISTORY),
             peak: 0.0,
             low: -1.0,
-            end_time: -1.0,
+            begin_us: 0,
+            elapsed: 0.0,
             mark_time: 0.0,
             mark_bytes: 0,
             mark_retrans: 0,
@@ -121,24 +131,50 @@ impl Sampler {
         }
     }
 
-    /// The seconds that the test has run, which stop counting once every stream is done.
+    /// The seconds that the test has been active as of the last sample: from the first
+    /// data to the last (or to that sample, while any stream runs). Same as `Snapshot::elapsed`.
     pub fn active_seconds(&self) -> f64 {
-        if self.end_time >= 0.0 {
-            self.end_time
-        } else {
-            self.start.elapsed().as_secs_f64()
-        }
+        self.elapsed
+    }
+
+    /// Seconds since the shared clock started (setup included).
+    pub fn clock(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    /// When the first data moved, in seconds on the shared clock, once known.
+    pub fn begin_secs(&self) -> Option<f64> {
+        if self.begin_us == 0 { None } else { Some((self.begin_us as f64) / 1.0e6) }
     }
 
     /// Reads every counter and works out the rates since the last call.
     pub fn sample(&mut self, shared: &Shared, info: &Info, state: &'static str) -> Snapshot {
-        let now = self.start.elapsed().as_secs_f64();
+        let since = self.start.elapsed();
+        let now = since.as_secs_f64();
+        let now_micros = since.as_micros();
+        let now_us = if now_micros > u64::MAX as u128 { u64::MAX } else { now_micros as u64 };
+        // Read `done` first: each stream stores `finished_us` before it.
         let all_done = shared.all_done();
-        if all_done && self.end_time < 0.0 {
-            self.end_time = now;
+        let mut begin_us: u64 = 0;
+        let mut last_us: u64 = 0;
+        for stat in shared.streams.iter() {
+            let started = stat.started_us.load(Ordering::Relaxed);
+            if started > 0 && (begin_us == 0 || started < begin_us) {
+                begin_us = started;
+            }
+            let finished = stat.finished_us.load(Ordering::Relaxed);
+            if finished > last_us {
+                last_us = finished;
+            }
         }
+        let end_us = if all_done { last_us } else { now_us };
+        let span_us = if begin_us == 0 { 0 } else { end_us.saturating_sub(begin_us) };
+        let elapsed = (span_us as f64) / 1.0e6;
+        self.begin_us = begin_us;
+        self.elapsed = elapsed;
+
         let step = now - self.last_time;
-        let advance = step >= 0.02 && self.end_time < 0.0;
+        let advance = step >= 0.02 && !all_done;
 
         let mut streams: Vec<StreamView> = Vec::with_capacity(shared.streams.len());
         let mut total: u64 = 0;
@@ -175,9 +211,9 @@ impl Sampler {
                 }
             }
             let done = stat.done.load(Ordering::Relaxed);
-            if self.end_time > 0.001 {
+            if all_done {
                 // Once the test is over, a stream shows its average.
-                rate = (bytes as f64) * 8.0 / self.end_time;
+                rate = if elapsed > 0.001 { (bytes as f64) * 8.0 / elapsed } else { 0.0 };
             } else if done {
                 rate = 0.0;
             }
@@ -231,14 +267,14 @@ impl Sampler {
                 self.peak = rate;
             }
             // The first second is ramp-up, which would make the low meaningless.
-            if now >= 1.0 && (self.low < 0.0 || rate < self.low) {
+            if elapsed >= 1.0 && (self.low < 0.0 || rate < self.low) {
                 self.low = rate;
             }
         }
 
-        let elapsed = if self.end_time >= 0.0 { self.end_time } else { now };
+        // A span under a millisecond says too little to divide by.
         let average = if elapsed > 0.001 { (total as f64) * 8.0 / elapsed } else { 0.0 };
-        let current = if self.end_time >= 0.0 { average } else { self.recent() };
+        let current = if all_done { average } else { self.recent() };
         let cpu = sys::cpu_micros().saturating_sub(self.cpu_start);
         let cpu_pct = if now > 0.001 { (cpu as f64) / (now * 1_000_000.0) * 100.0 } else { 0.0 };
         let rtt_us = if rtt_count > 0 { rtt_sum / rtt_count } else { 0 };
@@ -294,12 +330,14 @@ impl Sampler {
     }
 
     /// The line for the interval that just ended, if one did. `force` ends it early.
+    /// Intervals end at whole multiples of `info.interval` of active time, give or
+    /// take half a tick, so they don't drift.
     pub fn interval_line(&mut self, snapshot: &Snapshot, info: &Info, force: bool) -> Option<String> {
         let span = snapshot.elapsed - self.mark_time;
         if span < 0.01 {
             return None;
         }
-        if !force && span + 0.001 < info.interval {
+        if !force && snapshot.elapsed + tick_secs(info) * 0.5 < next_boundary(self.mark_time, info) {
             return None;
         }
         let bytes = snapshot.total_bytes.saturating_sub(self.mark_bytes);
@@ -324,13 +362,61 @@ impl Sampler {
     }
 }
 
-/// How often to sample, in milliseconds.
-fn tick_ms(info: &Info) -> u32 {
-    if info.interval < 0.2 {
-        let ms = info.interval * 1000.0;
-        if ms < 50.0 { 50 } else { ms as u32 }
+/// The report interval, sanitised.
+fn interval_of(info: &Info) -> f64 {
+    if info.interval.is_finite() && info.interval > 0.0 { info.interval } else { 1.0 }
+}
+
+/// How often to sample, in seconds: at most 0.2 s, at least 0.05 s, and dividing the
+/// interval evenly so interval lines fall on ticks.
+fn tick_secs(info: &Info) -> f64 {
+    let interval = interval_of(info);
+    let mut parts = (interval / 0.2).ceil();
+    if !(parts >= 1.0) {
+        parts = 1.0;
+    }
+    if parts > 1.0e7 {
+        parts = 1.0e7;
+    }
+    let tick = interval / parts;
+    if tick < 0.05 { 0.05 } else { tick }
+}
+
+/// The first whole multiple of the interval after `mark` (the end of the last
+/// interval line), allowing half a tick of lateness in `mark`.
+fn next_boundary(mark: f64, info: &Info) -> f64 {
+    let interval = interval_of(info);
+    let mut done = ((mark + tick_secs(info) * 0.5) / interval).floor();
+    if !(done >= 0.0) {
+        done = 0.0;
+    }
+    if done > 1.0e12 {
+        done = 1.0e12;
+    }
+    (done + 1.0) * interval
+}
+
+/// Milliseconds to wait from `now` until the next tick, with ticks at `anchor + k * tick`
+/// (k >= 1) in seconds on the shared clock. A tick less than a quarter-tick away is skipped.
+fn wait_ms(now: f64, anchor: f64, tick: f64) -> u32 {
+    let mut ahead = (now - anchor) / tick;
+    if !(ahead >= 0.0) {
+        ahead = 0.0;
+    }
+    if ahead > 1.0e12 {
+        ahead = 1.0e12;
+    }
+    let mut target = anchor + (ahead.floor() + 1.0) * tick;
+    if target - now < tick * 0.25 {
+        target += tick;
+    }
+    let ms = ((target - now) * 1000.0).ceil();
+    if !(ms >= 1.0) {
+        1
+    } else if ms > 10_000.0 {
+        10_000
     } else {
-        200
+        ms as u32
     }
 }
 
@@ -344,14 +430,25 @@ pub fn watch(
     signals: Option<&Signals>,
     limit: f64,
 ) -> bool {
-    let tick = tick_ms(info);
+    let tick = tick_secs(info);
+    // Ticks run on a fixed grid: from the shared clock's start until the first data
+    // moves, then from that moment, so the active time is a whole number of ticks.
+    let mut anchor: f64 = 0.0;
+    let mut anchored = false;
     // The header waits for the first sample, by when the sockets' real sizes are known.
     let mut headed = ui.tui;
     loop {
+        if !anchored {
+            if let Some(begin) = sampler.begin_secs() {
+                anchor = begin;
+                anchored = true;
+            }
+        }
+        let ms = wait_ms(sampler.clock(), anchor, tick);
         let signalled = match signals {
-            Some(set) => sys::wait_signal(set, tick),
+            Some(set) => sys::wait_signal(set, ms),
             None => {
-                thread::sleep(Duration::from_millis(tick as u64));
+                thread::sleep(Duration::from_millis(ms as u64));
                 false
             }
         };
@@ -375,7 +472,7 @@ pub fn watch(
         if shared.all_done() || shared.stopped() {
             return false;
         }
-        if snapshot.elapsed > limit {
+        if sampler.clock() > limit {
             shared.fail(String::from("the test did not finish in time"));
             return false;
         }

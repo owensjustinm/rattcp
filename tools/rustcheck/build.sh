@@ -18,5 +18,6 @@ cp "$REPO"/src/*.rs "$OUT/src/"
 cp "$REPO/tools/rustcheck/shim.rs" "$OUT/src/shim.rs"
 sed -i 's/std::os::linux/crate::shim::linux/g; s/std::signal/crate::shim::signal/g; s/std::io::write_all(/crate::shim::write_all(/g' "$OUT"/src/*.rs
 sed -i 's/^mod args;/mod shim;\nmod args;/' "$OUT/src/main.rs"
-rustc --edition 2024 -O -A warnings "$OUT/src/main.rs" -o "$OUT/rattcp-rs"
+# Overflow checks and abort-on-panic mirror Rattle, where both end the process.
+rustc --edition 2024 -O -C overflow-checks=on -C panic=abort -A warnings "$OUT/src/main.rs" -o "$OUT/rattcp-rs"
 echo "built $OUT/rattcp-rs (rustc; not a Rattle build)"

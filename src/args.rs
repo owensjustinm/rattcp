@@ -29,6 +29,8 @@ pub const MIN_MSS: u64 = 88;
 pub const MAX_MSS: u64 = 65495;
 pub const MAX_CONGESTION_LEN: usize = 15;
 pub const MAX_HOST_LEN: usize = 255;
+/// The most buffer memory a test may ask for: `len` x `streams`, 256 MiB.
+pub const MAX_BUFFER_MEMORY: u64 = 256 * 1024 * 1024;
 
 /// What the command line asks for.
 pub enum Parsed {
@@ -374,6 +376,7 @@ fn finish(st: State) -> Result<Parsed, String> {
         Some(len) => check_buflen(len, cfg.udp)?,
         None => default_buflen(cfg.udp),
     };
+    check_memory(cfg.buflen, cfg.streams)?;
     cfg.rate_bps = match st.rate {
         Some(bps) => bps,
         None => default_rate(cfg.udp),
@@ -449,6 +452,21 @@ pub fn check_buflen(len: u64, udp: bool) -> Result<usize, String> {
         return Err(format!("TCP buffer length {} is out of range (1..=16m)", len));
     }
     Ok(len as usize)
+}
+
+/// Refuses a test whose buffers (`buflen` per stream) would total more than 256 MiB.
+/// Used for both the command line and a client's request.
+pub fn check_memory(buflen: usize, streams: usize) -> Result<(), String> {
+    let total = (buflen as u64).saturating_mul(streams as u64);
+    if total > MAX_BUFFER_MEMORY {
+        return Err(format!(
+            "buffer length {} x {} streams is {} MiB of buffers; at most 256 MiB is allowed (use a smaller -l or fewer -N)",
+            buflen,
+            streams,
+            total / (1024 * 1024)
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_duration(secs: f64) -> Result<f64, String> {
@@ -563,7 +581,8 @@ TEST PARAMETERS (client):
     -i, --interval SECS      Report interval (default 1, at least 0.1)
     -N, --streams N          Parallel streams (default 1, at most {})
     -l, --buflen SIZE        Bytes per write, or per datagram
-                             (default 65536 TCP, 1200 UDP; UDP 20..=65507, TCP up to 16m)
+                             (default 65536 TCP, 1200 UDP; UDP 20..=65507, TCP up to 16m;
+                             buflen x streams at most 256m)
     -w, --window SIZE        Socket send/receive buffer (default: system's; at most 1g)
     -R, --rate RATE          Per-stream rate limit in bits/s
                              (default unlimited for TCP, 1m for UDP; 0 = unlimited)

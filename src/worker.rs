@@ -1,9 +1,11 @@
 //! The data-path loops. Each runs on its own thread (the caller spawns it),
 //! updates `shared.streams[..]` with relaxed atomics, leaves within ~250 ms of
-//! `shared.stopped()`, and marks its stream(s) done when it returns.
+//! `shared.stopped()`, and marks its stream(s) done when it returns. Each stream
+//! records when its data started and ended (`started_us`/`finished_us`, against
+//! `shared.epoch`) before it is marked done; the monitor times the test from those.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -30,8 +32,12 @@ const MAX_SLEEP_US: u128 = 100_000;
 const MAX_DEBT_US: u128 = 100_000;
 const FIN_COUNT: u32 = 5;
 const FIN_GAP_MS: u64 = 20;
-const HELLO_COUNT: u32 = 3;
-const HELLO_GAP_MS: u64 = 10;
+/// Rounds of HELLOs the client sends (one per stream per round), and the gap between rounds.
+pub const HELLO_ROUNDS: u32 = 3;
+pub const HELLO_GAP_MS: u64 = 10;
+/// A FIN whose count is further than this past the highest sequence seen is
+/// not believed for loss accounting.
+const FIN_SLACK: u64 = 1_000_000;
 const RECV_BUFFER: usize = 65536;
 /// Reads between TCP_INFO samples on the receiving side.
 const RECV_INFO_EVERY: u32 = 1024;
@@ -184,6 +190,7 @@ pub fn tcp_send(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
     let mut pacer = Pacer::new(rate_bps);
     let pacing = rate_bps != 0;
     let mut next_info = later(Instant::now(), INFO_EVERY_MS);
+    let mut started = false;
 
     loop {
         if shared.stopped() {
@@ -208,6 +215,10 @@ pub fn tcp_send(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
                 break;
             }
             Ok(count) => {
+                if !started {
+                    started = true;
+                    stat.mark_started(shared.micros_at(now));
+                }
                 stat.bytes.fetch_add(count as u64, Ordering::Relaxed);
                 if pacing {
                     pacer.sent(count);
@@ -226,9 +237,11 @@ pub fn tcp_send(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
         }
     }
 
+    // The data ended with the last write, before the shutdown.
+    stat.mark_finished(shared.micros());
     let _ = stream.shutdown(Shutdown::Write);
     store_info(stat, fd);
-    stat.done.store(true, Ordering::Relaxed);
+    stat.mark_done();
 }
 
 /// Reads until EOF or stop, with a 200 ms read timeout so it notices `stop`.
@@ -251,8 +264,14 @@ pub fn tcp_recv(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
             break;
         }
         match stream.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => {
+                stat.mark_finished(shared.micros());
+                break;
+            }
             Ok(count) => {
+                if reads == 0 {
+                    stat.mark_started(shared.micros());
+                }
                 stat.bytes.fetch_add(count as u64, Ordering::Relaxed);
                 reads = reads.wrapping_add(1);
                 if reads % RECV_INFO_EVERY == 1 {
@@ -276,8 +295,10 @@ pub fn tcp_recv(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
         }
     }
 
+    // Stopped or failed before EOF: the data ended now. (No-op after EOF.)
+    stat.mark_finished(shared.micros());
     store_info(stat, fd);
-    stat.done.store(true, Ordering::Relaxed);
+    stat.mark_done();
 }
 
 /// Writes the 20-byte header: kind, stream id, two zero bytes, sequence (BE u64),
@@ -353,6 +374,9 @@ pub fn udp_send(socket: UdpSocket, target: Option<SocketAddr>, shared: Arc<Share
         write_header(&mut buffer, KIND_DATA, index, sequence, micros_since(now, start));
         match send_datagram(&socket, target, &buffer) {
             Ok(count) => {
+                if sequence == 0 {
+                    stat.mark_started(shared.micros_at(now));
+                }
                 stat.bytes.fetch_add(count as u64, Ordering::Relaxed);
                 stat.packets.fetch_add(1, Ordering::Relaxed);
                 sequence = sequence.wrapping_add(1);
@@ -382,6 +406,8 @@ pub fn udp_send(socket: UdpSocket, target: Option<SocketAddr>, shared: Arc<Share
         }
     }
 
+    // The data ended with the last datagram, before the FINs.
+    stat.mark_finished(shared.micros());
     // FIN carries the number of data datagrams sent. Errors no longer matter.
     let mut fins = 0;
     while fins < FIN_COUNT {
@@ -392,7 +418,7 @@ pub fn udp_send(socket: UdpSocket, target: Option<SocketAddr>, shared: Arc<Share
             thread::sleep(Duration::from_millis(FIN_GAP_MS));
         }
     }
-    stat.done.store(true, Ordering::Relaxed);
+    stat.mark_done();
 }
 
 /// A receiver's private view of one stream, for loss and jitter.
@@ -403,12 +429,24 @@ struct Track {
     /// The previous datagram's transit time (arrival - send), microseconds.
     transit: i64,
     jitter: f64,
+    /// When the latest data datagram arrived, µs since `shared.epoch`; 0 if none yet.
+    last_us: u64,
 }
 
 impl Track {
     fn new() -> Track {
-        Track { seen: false, highest: 0, packets: 0, transit: 0, jitter: 0.0 }
+        Track { seen: false, highest: 0, packets: 0, transit: 0, jitter: 0.0, last_us: 0 }
     }
+}
+
+/// Marks a receiver's stream done, its data having ended with the last datagram that arrived.
+fn end_stream(stat: &StreamStat, track: Option<&Track>) {
+    if let Some(track) = track {
+        if track.last_us > 0 {
+            stat.mark_finished(track.last_us);
+        }
+    }
+    stat.mark_done();
 }
 
 /// True when every stream this call answers for is done.
@@ -426,7 +464,9 @@ fn finished(shared: &Shared, only: Option<usize>) -> bool {
 /// bytes, packets, lost, out_of_order and RFC 3550 jitter (µs). A FIN marks its
 /// stream done; HELLOs are ignored. `only`: Some(i) returns when stream i is done,
 /// None when all are. Always returns on stop, and marks its stream(s) done.
-pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buflen: usize) {
+/// `peer`: Some(ip) drops datagrams from any other address (for an unconnected
+/// socket); None takes everything (a connected socket, which the kernel filters).
+pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buflen: usize, peer: Option<IpAddr>) {
     let count = shared.streams.len();
     let _ = socket.set_read_timeout(Some(Duration::from_millis(POLL_MS)));
     let fd = sys::fd_of(&socket);
@@ -457,7 +497,19 @@ pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buf
         if shared.stopped() || finished(&*shared, only) {
             break;
         }
-        let length = match socket.recv(&mut buffer) {
+        let received = match peer {
+            Some(want) => match socket.recv_from(&mut buffer) {
+                Ok((length, from)) => {
+                    if from.ip() != want {
+                        continue;
+                    }
+                    Ok(length)
+                }
+                Err(error) => Err(error),
+            },
+            None => socket.recv(&mut buffer),
+        };
+        let length = match received {
             Ok(length) => length,
             Err(error) => {
                 let kind = error.kind();
@@ -488,13 +540,15 @@ pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buf
             continue;
         }
         if kind == KIND_FIN {
-            // The FIN's count also catches loss at the tail of the test.
-            if track.packets <= sequence {
+            // The FIN's count also catches loss at the tail of the test, unless it is
+            // implausibly far past anything seen.
+            let next = if track.seen { track.highest.saturating_add(1) } else { 0 };
+            if track.packets <= sequence && sequence <= next.saturating_add(FIN_SLACK) {
                 let lost = sequence - track.packets;
-                let by_highest = if track.seen { track.highest.saturating_add(1).saturating_sub(track.packets) } else { 0 };
+                let by_highest = if track.seen { next.saturating_sub(track.packets) } else { 0 };
                 stat.lost.store(if lost > by_highest { lost } else { by_highest }, Ordering::Relaxed);
             }
-            stat.done.store(true, Ordering::Relaxed);
+            end_stream(stat, Some(&*track));
             continue;
         }
         if kind != KIND_DATA {
@@ -502,7 +556,11 @@ pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buf
         }
 
         let sent_us = u64_be_at(&buffer, 12);
-        let arrival_us = micros_since(Instant::now(), base);
+        let arrived = Instant::now();
+        let arrival_us = micros_since(arrived, base);
+        let at_us = shared.micros_at(arrived);
+        stat.mark_started(at_us);
+        track.last_us = at_us;
         stat.bytes.fetch_add(length as u64, Ordering::Relaxed);
         stat.packets.fetch_add(1, Ordering::Relaxed);
         track.packets = track.packets.saturating_add(1);
@@ -530,47 +588,33 @@ pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buf
     match only {
         Some(index) => {
             if let Some(stat) = shared.streams.get(index) {
-                stat.done.store(true, Ordering::Relaxed);
+                end_stream(stat, tracks.get(index));
             }
         }
         None => {
+            let mut index = 0;
             for stat in shared.streams.iter() {
-                stat.done.store(true, Ordering::Relaxed);
+                end_stream(stat, tracks.get(index));
+                index += 1;
             }
         }
     }
 }
 
-/// Reverse-mode hole punching, client side: announces stream `index` from `socket`
-/// (connected to the server's data port) three times. Fails only if all three fail.
+/// Reverse-mode hole punching, client side: sends one HELLO for stream `index` from
+/// `socket` (connected to the server's data port). The client sends `HELLO_ROUNDS`
+/// rounds, one HELLO per stream each, `HELLO_GAP_MS` apart.
 pub fn udp_hello(socket: &UdpSocket, index: usize) -> io::Result<()> {
     let mut buffer = [0u8; UDP_HEADER];
     write_header(&mut buffer, KIND_HELLO, index, 0, 0);
-    let mut last: Option<io::Error> = None;
-    let mut sent = false;
-    let mut i = 0;
-    while i < HELLO_COUNT {
-        match socket.send(&buffer) {
-            Ok(_) => sent = true,
-            Err(error) => last = Some(error),
-        }
-        i += 1;
-        if i < HELLO_COUNT {
-            thread::sleep(Duration::from_millis(HELLO_GAP_MS));
-        }
-    }
-    if sent {
-        return Ok(());
-    }
-    match last {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    socket.send(&buffer)?;
+    Ok(())
 }
 
 /// Server side: waits up to `timeout` for a HELLO from each of `streams` stream ids
 /// and returns each one's source address (index = id). TimedOut if any is missing.
-pub fn udp_wait_hellos(socket: &UdpSocket, streams: usize, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
+/// HELLOs from any address but `peer` (the control connection's) are ignored.
+pub fn udp_wait_hellos(socket: &UdpSocket, streams: usize, timeout: Duration, peer: IpAddr) -> io::Result<Vec<SocketAddr>> {
     let mut found: Vec<Option<SocketAddr>> = Vec::with_capacity(streams);
     let mut i = 0;
     while i < streams {
@@ -588,6 +632,9 @@ pub fn udp_wait_hellos(socket: &UdpSocket, streams: usize, timeout: Duration) ->
         }
         match socket.recv_from(&mut buffer) {
             Ok((length, from)) => {
+                if from.ip() != peer {
+                    continue;
+                }
                 if length >= UDP_HEADER && buffer[0] == KIND_HELLO {
                     let id = buffer[1] as usize;
                     if let Some(slot) = found.get_mut(id) {

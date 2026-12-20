@@ -10,6 +10,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::linux;
+use std::signal::Signals;
+use std::time::{Duration, Instant};
 
 use crate::model::Config;
 
@@ -19,6 +21,8 @@ const AF_INET6: u32 = 10;
 const SOCK_STREAM_CLOEXEC: u32 = 0x8_0001;
 /// SOCK_DGRAM | SOCK_CLOEXEC, as std uses (net/socket.rt `DATAGRAMS`).
 const SOCK_DGRAM_CLOEXEC: u32 = 0x8_0002;
+/// SOCK_NONBLOCK, or'ed into the type for a connect that can time out.
+const SOCK_NONBLOCK: u32 = 0x800;
 
 const SOL_SOCKET: u32 = 1;
 const SO_REUSEADDR: u32 = 2;
@@ -37,9 +41,14 @@ const TCGETS: u32 = 0x5401;
 const TIOCGWINSZ: u32 = 0x5413;
 const RUSAGE_SELF: u32 = 0;
 const POLLIN: u8 = 1;
+const POLLOUT: u8 = 4;
+/// The longest single wait in `tcp_connect`, so a signal is noticed promptly.
+const CONNECT_SLICE_MS: u128 = 200;
 
 const EINTR: isize = -4;
 const EISCONN: isize = -106;
+const EALREADY: isize = -114;
+const EINPROGRESS: isize = -115;
 const LISTEN_BACKLOG: u32 = 128;
 
 /// Turns a raw kernel answer into a result: negative means -errno.
@@ -134,8 +143,9 @@ fn bind_raw(fd: u32, address: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
-/// Blocking connect; retries EINTR and takes EISCONN as success, like std (net/socket.rt `connect`).
-fn connect_raw(fd: u32, address: SocketAddr) -> io::Result<()> {
+/// Starts a connect on a non-blocking socket. Ok(true): connected already;
+/// Ok(false): in progress (EINPROGRESS/EALREADY). Retries EINTR; EISCONN is success.
+fn connect_raw(fd: u32, address: SocketAddr) -> io::Result<bool> {
     let (raw, size) = sockaddr(address);
     loop {
         let answer = linux::connect(fd, Some(&raw[..size]), size as u32);
@@ -143,10 +153,44 @@ fn connect_raw(fd: u32, address: SocketAddr) -> io::Result<()> {
             continue;
         }
         if answer == EISCONN {
-            return Ok(());
+            return Ok(true);
+        }
+        if answer == EINPROGRESS || answer == EALREADY {
+            return Ok(false);
         }
         check(answer)?;
-        return Ok(());
+        return Ok(true);
+    }
+}
+
+/// Waits until a connecting socket is writable (connected or failed), in slices of at
+/// most 200 ms, looking at the signalfd between them. TimedOut once `deadline` passes;
+/// Interrupted if a signal is pending (it is left for the caller).
+fn wait_connected(fd: u32, deadline: Instant, signals: Option<&Signals>) -> io::Result<()> {
+    let [a, b, c, d] = fd.to_le_bytes();
+    loop {
+        if let Some(set) = signals {
+            if wait_signal(set, 0) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out"));
+        }
+        let left = deadline.saturating_duration_since(now).as_millis();
+        let slice = if left > CONNECT_SLICE_MS { CONNECT_SLICE_MS } else { left };
+        let slice = if slice < 1 { 1 } else { slice as u32 };
+        let mut entry = [a, b, c, d, POLLOUT, 0, 0, 0];
+        let answer = linux::poll(&mut entry, 1, slice);
+        if answer == EINTR || answer == 0 {
+            continue;
+        }
+        check(answer)?;
+        // POLLOUT, or POLLERR/POLLHUP for a failed connect: SO_ERROR tells which.
+        if entry[6] != 0 || entry[7] != 0 {
+            return Ok(());
+        }
     }
 }
 
@@ -233,12 +277,25 @@ fn prepare_tcp(fd: u32, ipv4: bool, cfg: &Config) {
 
 /// Connects with SO_SNDBUF/SO_RCVBUF, MSS, congestion control and TOS set before
 /// connect (so window scaling is negotiated for the requested window), then applies nodelay.
-pub fn tcp_connect(address: SocketAddr, cfg: &Config) -> io::Result<TcpStream> {
-    let fd = new_socket(family_of(address), SOCK_STREAM_CLOEXEC)?;
+/// Gives up with `TimedOut` after `timeout`, and with `Interrupted` (leaving the signal
+/// pending) as soon as a signal arrives on `signals`. The stream it returns is blocking.
+pub fn tcp_connect(address: SocketAddr, cfg: &Config, timeout: Duration, signals: Option<&Signals>) -> io::Result<TcpStream> {
+    let started = Instant::now();
+    let deadline = match started.checked_add(timeout) {
+        Some(instant) => instant,
+        None => started,
+    };
+    let fd = new_socket(family_of(address), SOCK_STREAM_CLOEXEC | SOCK_NONBLOCK)?;
     // The stream owns the descriptor from here on, so an early return closes it.
     let stream = unsafe { TcpStream::from_raw_fd(fd as i32) };
     prepare_tcp(fd, address.is_ipv4(), cfg);
-    connect_raw(fd, address)?;
+    if !connect_raw(fd, address)? {
+        wait_connected(fd, deadline, signals)?;
+        if let Some(error) = stream.take_error()? {
+            return Err(error);
+        }
+    }
+    stream.set_nonblocking(false)?;
     if cfg.nodelay {
         let _ = stream.set_nodelay(true);
     }

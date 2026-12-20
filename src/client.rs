@@ -32,27 +32,49 @@ fn explain<T>(result: io::Result<T>, what: &str) -> Result<T, String> {
     }
 }
 
+/// How long to wait for a TCP connection, the server's reply, and its closing report.
+const CONNECT_SECONDS: u64 = 10;
+const REPLY_SECONDS: u64 = 10;
+const RESULT_SECONDS: u64 = 15;
+/// The read timeout while waiting on the control connection, so Ctrl-C is noticed.
+const WAIT_SLICE_MS: u64 = 250;
+
+/// Ctrl-C (or SIGTERM) before the test started: no summary to show.
+fn interrupted() -> u8 {
+    eprintln!("rattcp: interrupted");
+    130
+}
+
+fn is_interrupted(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+}
+
 fn test(cfg: &Config, signals: Option<&Signals>) -> Result<u8, String> {
     let control_address = explain(sys::resolve(cfg.host.as_str(), cfg.ctl_port), "cannot resolve the server")?;
-    let control = explain(
-        TcpStream::connect_timeout(&control_address, Duration::from_secs(5)),
-        "cannot reach the server's control port",
-    )?;
+    // A default Config sets no socket options on the control connection.
+    let control = match sys::tcp_connect(control_address, &Config::new(), Duration::from_secs(CONNECT_SECONDS), signals) {
+        Ok(stream) => stream,
+        Err(error) if is_interrupted(&error) => return Ok(interrupted()),
+        Err(error) => return Err(format!("cannot reach the server's control port: {}", error)),
+    };
     let _ = control.set_nodelay(true);
-    let _ = control.set_read_timeout(Some(Duration::from_secs(10)));
     explain(proto::write_line(&control, proto::encode_request(cfg).as_str()), "cannot send the request")?;
-    let reply = explain(proto::read_line(&control, 512), "no answer from the server")?;
+    let reply = match wait_line(&control, 512, REPLY_SECONDS, signals) {
+        Ok(line) => line,
+        Err(error) if is_interrupted(&error) => return Ok(interrupted()),
+        Err(error) => return Err(format!("no answer from the server: {}", error)),
+    };
     let data_port = match proto::parse_reply(reply.as_str()) {
         Ok(port) => port,
         Err(message) => return Err(format!("the server refused: {}", message)),
     };
     let data_address = SocketAddr::new(control_address.ip(), data_port);
 
-    let shared = Arc::new(Shared::new(cfg.streams));
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::with_capacity(cfg.streams);
 
-    // Every socket is opened before any stream starts, so that they share one clock.
-    let start;
+    // Every socket is opened before the shared clock starts and any stream starts. The
+    // test is timed from the streams' own first and last data, not from this clock.
+    let shared: Arc<Shared>;
     if cfg.udp {
         let mut sockets: Vec<UdpSocket> = Vec::with_capacity(cfg.streams);
         let mut announcers: Vec<UdpSocket> = Vec::with_capacity(cfg.streams);
@@ -67,7 +89,8 @@ fn test(cfg: &Config, signals: Option<&Signals>) -> Result<u8, String> {
             sockets.push(socket);
             index += 1;
         }
-        start = Instant::now();
+        shared = Arc::new(Shared::new(cfg.streams));
+        let start = shared.epoch;
         let mut index = cfg.streams;
         while let Some(socket) = sockets.pop() {
             index -= 1;
@@ -75,29 +98,30 @@ fn test(cfg: &Config, signals: Option<&Signals>) -> Result<u8, String> {
             let (buflen, rate, duration, reverse) = (cfg.buflen, cfg.rate_bps, cfg.duration, cfg.reverse);
             workers.push(thread::spawn(move || {
                 if reverse {
-                    worker::udp_recv(socket, shared, Some(index), buflen);
+                    // Connected sockets: the kernel drops datagrams from anyone else.
+                    worker::udp_recv(socket, shared, Some(index), buflen, None);
                 } else {
                     worker::udp_send(socket, None, shared, index, buflen, rate, start, duration);
                 }
             }));
         }
-        // The server starts sending at the last announcement, so the receivers are already running.
-        let mut index = 0;
-        for socket in announcers.iter() {
-            if let Err(error) = worker::udp_hello(socket, index) {
-                shared.fail(format!("cannot announce a stream: {}", error));
-            }
-            index += 1;
-        }
+        // The server starts sending once it has heard from every stream, so the
+        // receivers are already running.
+        announce(announcers.as_slice(), &*shared);
     } else {
         let mut streams: Vec<TcpStream> = Vec::with_capacity(cfg.streams);
         let mut index = 0;
         while index < cfg.streams {
-            let stream = explain(sys::tcp_connect(data_address, cfg), "cannot reach the server's data port")?;
+            let stream = match sys::tcp_connect(data_address, cfg, Duration::from_secs(CONNECT_SECONDS), signals) {
+                Ok(stream) => stream,
+                Err(error) if is_interrupted(&error) => return Ok(interrupted()),
+                Err(error) => return Err(format!("cannot reach the server's data port: {}", error)),
+            };
             streams.push(stream);
             index += 1;
         }
-        start = Instant::now();
+        shared = Arc::new(Shared::new(cfg.streams));
+        let start = shared.epoch;
         let mut index = cfg.streams;
         while let Some(stream) = streams.pop() {
             index -= 1;
@@ -125,7 +149,7 @@ fn test(cfg: &Config, signals: Option<&Signals>) -> Result<u8, String> {
         interval: cfg.interval,
     };
     let mut ui = Ui::new(cfg.ui);
-    let mut sampler = Sampler::new(start, cfg.streams);
+    let mut sampler = Sampler::new(shared.epoch, cfg.streams);
     let interrupted = monitor::watch(&shared, &info, &mut sampler, &mut ui, signals, cfg.duration + 15.0);
 
     shared.request_stop();
@@ -142,7 +166,7 @@ fn test(cfg: &Config, signals: Option<&Signals>) -> Result<u8, String> {
         thread::sleep(Duration::from_millis(250));
         let _ = proto::write_line(&control, "END");
     }
-    let remote = read_result(&control);
+    let remote = read_result(&control, signals);
 
     let note = if interrupted {
         String::from("interrupted")
@@ -160,10 +184,82 @@ fn test(cfg: &Config, signals: Option<&Signals>) -> Result<u8, String> {
     Ok(if interrupted { 130 } else { 0 })
 }
 
-/// The server's closing report, if it sends one in time.
-fn read_result(control: &TcpStream) -> Option<RemoteResult> {
-    let _ = control.set_read_timeout(Some(Duration::from_secs(15)));
-    match proto::read_line(control, 1024) {
+/// Reverse UDP: announces every stream to the server, one HELLO per socket per round,
+/// `HELLO_ROUNDS` rounds `HELLO_GAP_MS` apart. A stream none of whose HELLOs could be
+/// sent fails the test.
+fn announce(announcers: &[UdpSocket], shared: &Shared) {
+    let mut sent: Vec<bool> = vec![false; announcers.len()];
+    let mut last_error: Option<io::Error> = None;
+    let mut round = 0;
+    while round < worker::HELLO_ROUNDS {
+        let mut index = 0;
+        for socket in announcers.iter() {
+            match worker::udp_hello(socket, index) {
+                Ok(()) => {
+                    if let Some(slot) = sent.get_mut(index) {
+                        *slot = true;
+                    }
+                }
+                Err(error) => last_error = Some(error),
+            }
+            index += 1;
+        }
+        round += 1;
+        if round < worker::HELLO_ROUNDS {
+            thread::sleep(Duration::from_millis(worker::HELLO_GAP_MS));
+        }
+    }
+    for ok in sent.iter() {
+        if !*ok {
+            let reason = match &last_error {
+                Some(error) => format!("{}", error),
+                None => String::from("unknown error"),
+            };
+            shared.fail(format!("cannot announce a stream: {}", reason));
+            return;
+        }
+    }
+}
+
+/// Waits up to `seconds` for a line on the control connection, in read-timeout
+/// slices of `WAIT_SLICE_MS`. Fails with `Interrupted` (leaving the signal pending)
+/// if a signal arrives first, and `TimedOut` at the deadline.
+fn wait_line(control: &TcpStream, limit: usize, seconds: u64, signals: Option<&Signals>) -> io::Result<String> {
+    let now = Instant::now();
+    let deadline = match now.checked_add(Duration::from_secs(seconds)) {
+        Some(instant) => instant,
+        None => now,
+    };
+    control.set_read_timeout(Some(Duration::from_millis(WAIT_SLICE_MS)))?;
+    // Wait for the first byte (or EOF) with `peek`, which consumes nothing.
+    let mut probe = [0u8; 1];
+    loop {
+        if let Some(set) = signals {
+            if sys::wait_signal(set, 0) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        match control.peek(&mut probe) {
+            Ok(_) => break,
+            Err(error) => {
+                let kind = error.kind();
+                if kind == io::ErrorKind::WouldBlock || kind == io::ErrorKind::TimedOut || kind == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    proto::read_line(control, limit, Some(deadline))
+}
+
+/// The server's closing report, if it sends one within `RESULT_SECONDS` and no
+/// (further) signal arrives meanwhile.
+fn read_result(control: &TcpStream, signals: Option<&Signals>) -> Option<RemoteResult> {
+    match wait_line(control, proto::MAX_LINE, RESULT_SECONDS, signals) {
         Ok(line) => match proto::parse_result(line.as_str()) {
             Ok(result) => Some(result),
             Err(_) => None,

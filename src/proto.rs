@@ -13,6 +13,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::time::Instant;
 
 use crate::args;
 use crate::model::{Config, RemoteResult};
@@ -142,6 +143,7 @@ fn build_config(req: Request) -> Result<Config, String> {
     cfg.streams = required(req.streams, "streams")?;
     cfg.buflen = args::check_buflen(required(req.buflen, "len")?, cfg.udp)?;
     cfg.duration = required(req.duration, "time")?;
+    args::check_memory(cfg.buflen, cfg.streams)?;
     cfg.window = req.window.unwrap_or(0);
     cfg.rate_bps = req.rate.unwrap_or(0);
     cfg.nodelay = req.nodelay.unwrap_or(false);
@@ -323,17 +325,31 @@ fn invalid_data(message: &str) -> io::Error {
 ///
 /// Strips a trailing `\r`. Fails with `InvalidData` if the line is longer than
 /// `limit` bytes or holds anything but printable ASCII and tabs, and with
-/// `UnexpectedEof` if the peer closes first. A read timeout set on `stream`
-/// surfaces as the read's own error (usually `WouldBlock`).
-pub fn read_line(stream: &TcpStream, limit: usize) -> io::Result<String> {
+/// `UnexpectedEof` if the peer closes first.
+///
+/// With `deadline` None, a read timeout set on `stream` surfaces as the read's
+/// own error (usually `WouldBlock`). With Some, read timeouts are retried and the
+/// call fails with `TimedOut` once the deadline has passed; it is checked after
+/// every read attempt, so set a short read timeout for it to be noticed promptly.
+pub fn read_line(stream: &TcpStream, limit: usize, deadline: Option<Instant>) -> io::Result<String> {
     let mut reader: &TcpStream = stream;
     let mut line: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        let n = match reader.read(&mut byte) {
+        let attempt = reader.read(&mut byte);
+        if let Some(end) = deadline {
+            if Instant::now() >= end {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out reading a control line"));
+            }
+        }
+        let n = match attempt {
             Ok(n) => n,
             Err(e) => {
-                if e.kind() == io::ErrorKind::Interrupted {
+                let kind = e.kind();
+                if kind == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if deadline.is_some() && (kind == io::ErrorKind::WouldBlock || kind == io::ErrorKind::TimedOut) {
                     continue;
                 }
                 return Err(e);

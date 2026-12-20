@@ -3,6 +3,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 pub const VERSION: &str = "0.1.0";
 pub const DEFAULT_CTL_PORT: u16 = 5100;
@@ -87,6 +88,12 @@ pub struct StreamStat {
     pub mss: AtomicU64,
     pub sndbuf: AtomicU64,
     pub rcvbuf: AtomicU64,
+    /// When the stream's first data was sent or received, in microseconds since
+    /// `Shared::epoch` (at least 1). 0: not yet.
+    pub started_us: AtomicU64,
+    /// When the stream's data ended (last write, EOF, or the last datagram's
+    /// arrival), in microseconds since `Shared::epoch`. 0: not yet. Stored before `done`.
+    pub finished_us: AtomicU64,
     pub done: AtomicBool,
 }
 
@@ -104,13 +111,38 @@ impl StreamStat {
             mss: AtomicU64::new(0),
             sndbuf: AtomicU64::new(0),
             rcvbuf: AtomicU64::new(0),
+            started_us: AtomicU64::new(0),
+            finished_us: AtomicU64::new(0),
             done: AtomicBool::new(false),
         }
+    }
+
+    /// Records the first data's time `us` (from `Shared::micros`), once.
+    pub fn mark_started(&self, us: u64) {
+        if self.started_us.load(Ordering::Relaxed) == 0 {
+            self.started_us.store(if us == 0 { 1 } else { us }, Ordering::Relaxed);
+        }
+    }
+
+    /// Records when the data ended, once, if any data was seen.
+    pub fn mark_finished(&self, us: u64) {
+        let started = self.started_us.load(Ordering::Relaxed);
+        if started == 0 || self.finished_us.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        self.finished_us.store(if us < started { started } else { us }, Ordering::Relaxed);
+    }
+
+    /// Marks the stream done; `finished_us` must already be stored.
+    pub fn mark_done(&self) {
+        self.done.store(true, Ordering::Release);
     }
 }
 
 /// What one side of a test shares between its threads.
 pub struct Shared {
+    /// The clock that every stream's `started_us` and `finished_us` count from.
+    pub epoch: Instant,
     pub stop: AtomicBool,
     pub streams: Vec<StreamStat>,
     pub error: Mutex<Option<String>>,
@@ -124,7 +156,24 @@ impl Shared {
             list.push(StreamStat::new());
             i += 1;
         }
-        Shared { stop: AtomicBool::new(false), streams: list, error: Mutex::new(None) }
+        Shared { epoch: Instant::now(), stop: AtomicBool::new(false), streams: list, error: Mutex::new(None) }
+    }
+
+    /// Microseconds from `epoch` to `now`, at least 1 (0 means "not yet" in the stream stats).
+    pub fn micros_at(&self, now: Instant) -> u64 {
+        let micros = now.saturating_duration_since(self.epoch).as_micros();
+        if micros > u64::MAX as u128 {
+            u64::MAX
+        } else if micros == 0 {
+            1
+        } else {
+            micros as u64
+        }
+    }
+
+    /// `micros_at(Instant::now())`.
+    pub fn micros(&self) -> u64 {
+        self.micros_at(Instant::now())
     }
 
     pub fn stopped(&self) -> bool {
@@ -158,7 +207,7 @@ impl Shared {
 
     pub fn all_done(&self) -> bool {
         for stream in self.streams.iter() {
-            if !stream.done.load(Ordering::Relaxed) {
+            if !stream.done.load(Ordering::Acquire) {
                 return false;
             }
         }

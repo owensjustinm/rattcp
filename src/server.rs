@@ -15,8 +15,10 @@ use crate::proto;
 use crate::sys;
 use crate::worker;
 
-/// How long a client has to open its data streams.
+/// How long a client has to send its request, and to open its data streams.
 const SETUP_SECONDS: u64 = 10;
+/// The read timeout while reading the request, so the overall deadline is noticed.
+const REQUEST_SLICE_MS: u64 = 500;
 
 /// Serves tests until a signal arrives, or after one test with `once`. Returns the exit status.
 pub fn run(cfg: &Config, signals: Option<&Signals>) -> u8 {
@@ -112,8 +114,10 @@ fn session(
     ui: &mut Ui,
 ) -> bool {
     let _ = control.set_nodelay(true);
-    let _ = control.set_read_timeout(Some(Duration::from_secs(SETUP_SECONDS)));
-    let line = match proto::read_line(&control, 512) {
+    let _ = control.set_read_timeout(Some(Duration::from_millis(REQUEST_SLICE_MS)));
+    // The whole request must arrive within SETUP_SECONDS, however slowly it trickles in.
+    let deadline = later(Instant::now(), SETUP_SECONDS);
+    let line = match proto::read_line(&control, 512, Some(deadline)) {
         Ok(line) => line,
         Err(_) => return false,
     };
@@ -135,9 +139,10 @@ fn session(
         }
     };
 
+    // The shared clock starts once the data sockets are open, just before the workers.
     let shared = Arc::new(Shared::new(cfg.streams));
     let sends = cfg.reverse;
-    let start = Instant::now();
+    let start = shared.epoch;
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::with_capacity(cfg.streams);
     match carrier {
         Carrier::Tcp(mut streams) => {
@@ -176,8 +181,10 @@ fn session(
             } else {
                 let shared = shared.clone();
                 let buflen = cfg.buflen;
+                // The socket is not connected: take datagrams only from the client's address.
+                let from = peer.ip();
                 workers.push(thread::spawn(move || {
-                    worker::udp_recv(socket, shared, None, buflen);
+                    worker::udp_recv(socket, shared, None, buflen, Some(from));
                 }));
             }
         }
@@ -256,7 +263,7 @@ fn open_carrier(control: &TcpStream, peer: SocketAddr, cfg: &Config, ipv6: bool)
         }
         let mut targets: Vec<SocketAddr> = Vec::new();
         if cfg.reverse {
-            targets = match worker::udp_wait_hellos(&socket, cfg.streams, Duration::from_secs(SETUP_SECONDS)) {
+            targets = match worker::udp_wait_hellos(&socket, cfg.streams, Duration::from_secs(SETUP_SECONDS), peer.ip()) {
                 Ok(targets) => targets,
                 Err(error) => return Err(format!("the client's UDP streams did not arrive: {}", error)),
             };
@@ -277,10 +284,18 @@ fn open_carrier(control: &TcpStream, peer: SocketAddr, cfg: &Config, ipv6: bool)
     }
 }
 
+/// `seconds` after `now` (or `now`, if that cannot be represented).
+fn later(now: Instant, seconds: u64) -> Instant {
+    match now.checked_add(Duration::from_secs(seconds)) {
+        Some(instant) => instant,
+        None => now,
+    }
+}
+
 /// Accepts the client's data connections. Anyone else's are dropped.
 fn accept_streams(listener: &TcpListener, peer: SocketAddr, cfg: &Config) -> io::Result<Vec<TcpStream>> {
     listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + Duration::from_secs(SETUP_SECONDS);
+    let deadline = later(Instant::now(), SETUP_SECONDS);
     let mut streams: Vec<TcpStream> = Vec::with_capacity(cfg.streams);
     while streams.len() < cfg.streams {
         match listener.accept() {
@@ -312,7 +327,7 @@ fn hear_client(control: TcpStream, shared: Arc<Shared>, finished: Arc<AtomicBool
         if finished.load(Ordering::Relaxed) {
             return;
         }
-        match proto::read_line(&control, 64) {
+        match proto::read_line(&control, 64, None) {
             Ok(_) => {
                 shared.request_stop();
                 return;
