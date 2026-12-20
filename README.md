@@ -223,12 +223,17 @@ estimates jitter from the send times, RFC 3550-style.
 
 ## Building
 
-You need Rattle's compiler, which must be built from source first.
-**Bootstrapping Rattle takes several hours** (four to six on 12 cores with
-32 GiB of memory, per its README) and needs x86-64 Linux. Follow
-<https://github.com/anthropics/rattle> ("Building from source"); you also need
-[Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel` to build
-the standard library once.
+You need Rattle's compiler and compiled standard library, on x86-64 Linux. Either:
+
+- **Prebuilt:** download the archive from the
+  [rattle-toolchain](https://example.invalid/internal/rattle-toolchain)
+  release, extract it, and point `RATTLE_HOME` at the extracted folder. Nothing
+  else is needed.
+- **From source:** follow <https://github.com/anthropics/rattle> ("Building from
+  source"). The bootstrap took 2 h 44 min here; upstream quotes four to six hours
+  on 12 cores. You also need [Bazelisk](https://bazel.build/install/bazelisk)
+  installed as `bazel` to build the standard library once. `RATTLE_HOME` is then
+  the checkout's `rattle/` folder.
 
 ### With `build.sh` (no Bazel for rattcp itself)
 
