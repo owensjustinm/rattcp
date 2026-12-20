@@ -4,8 +4,14 @@
 //! client -> server   RATTCP 1 proto=tcp dir=tx streams=4 len=65536 win=0 time=10.000 rate=0 nodelay=0 tos=0 mss=0 cong=- port=5101
 //! server -> client   OK 5101            (the data port to connect to)  or  ERR <message>
 //!   ... data streams run ...
+//!   (diagnose probes only)  STEP .. and SAMPLE .. lines: what the receiver saw
 //! server -> client   RESULT bytes=.. secs=.. cpu=.. retrans=.. pkts=.. lost=.. ooo=.. jitter=.. sndbuf=.. rcvbuf=..
 //! ```
+//!
+//! A request with `diag=1` is a `--diagnose` probe. A server that knows the key
+//! answers `OK <port> diag=1` (or `ERR` if started with `--no-diagnose`); an older
+//! server ignores the key and answers a bare `OK <port>`, which tells the client it
+//! cannot diagnose. Nothing is added to the reply unless the request asked.
 //!
 //! `dir` is from the client's point of view: `tx` means the client sends.
 //! Everything read here may come from an untrusted peer, so every field is
@@ -16,6 +22,7 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 use crate::args;
+use crate::diag::{Bin, StepRecv};
 use crate::model::{Config, RemoteResult};
 
 pub const MAGIC: &str = "RATTCP";
@@ -29,8 +36,9 @@ pub fn encode_request(cfg: &Config) -> String {
     let dir = if cfg.reverse { "rx" } else { "tx" };
     let nodelay = if cfg.nodelay { 1 } else { 0 };
     let cong = if cfg.congestion.is_empty() { "-" } else { cfg.congestion.as_str() };
+    let diag = if cfg.diag { " diag=1" } else { "" };
     format!(
-        "{} {} proto={} dir={} streams={} len={} win={} time={:.3} rate={} nodelay={} tos={} mss={} cong={} port={}",
+        "{} {} proto={} dir={} streams={} len={} win={} time={:.3} rate={} nodelay={} tos={} mss={} cong={} port={}{}",
         MAGIC,
         PROTO_VERSION,
         proto,
@@ -44,7 +52,8 @@ pub fn encode_request(cfg: &Config) -> String {
         cfg.tos,
         cfg.mss,
         cong,
-        cfg.data_port
+        cfg.data_port,
+        diag
     )
 }
 
@@ -62,6 +71,7 @@ struct Request {
     mss: Option<u32>,
     congestion: Option<String>,
     port: Option<u16>,
+    diag: Option<bool>,
 }
 
 impl Request {
@@ -79,6 +89,7 @@ impl Request {
             mss: None,
             congestion: None,
             port: None,
+            diag: None,
         }
     }
 }
@@ -123,6 +134,7 @@ fn request_field(req: &mut Request, key: &str, value: &str) -> Result<(), String
         "mss" => set_once(&mut req.mss, key, parse_mss(value)?),
         "cong" => set_once(&mut req.congestion, key, parse_cong(value)?),
         "port" => set_once(&mut req.port, key, args::check_port(field_u64(key, value)?)?),
+        "diag" => set_once(&mut req.diag, key, parse_bool(key, value)?),
         _ => Ok(()),
     }
 }
@@ -150,6 +162,7 @@ fn build_config(req: Request) -> Result<Config, String> {
     cfg.tos = req.tos.unwrap_or(0);
     cfg.mss = req.mss.unwrap_or(0);
     cfg.congestion = req.congestion.unwrap_or(String::new());
+    cfg.diag = req.diag.unwrap_or(false);
     if let Some(port) = req.port {
         cfg.data_port = port;
     }
@@ -301,12 +314,22 @@ fn result_f64(key: &str, value: &str) -> Result<f64, String> {
 }
 
 /// Parses the server's reply to a request: `OK <dataport>` or `ERR <message>`.
-pub fn parse_reply(line: &str) -> Result<u16, String> {
+/// Also says whether the server confirmed a diagnose probe (`OK <dataport> diag=1`);
+/// other words after the port are ignored.
+pub fn parse_reply(line: &str) -> Result<(u16, bool), String> {
     if let Some(rest) = line.strip_prefix("OK ") {
-        return match parse_u64(rest.trim()) {
-            Some(n) if n >= 1 && n <= 65535 => Ok(n as u16),
-            _ => Err(String::from("server sent an invalid data port")),
+        let mut words = rest.split_ascii_whitespace();
+        let port = match parse_u64(words.next().unwrap_or("")) {
+            Some(n) if n >= 1 && n <= 65535 => n as u16,
+            _ => return Err(String::from("server sent an invalid data port")),
         };
+        let mut diag = false;
+        for word in words {
+            if word == "diag=1" {
+                diag = true;
+            }
+        }
+        return Ok((port, diag));
     }
     if line == "ERR" {
         return Err(String::from("server refused the test"));
@@ -315,6 +338,50 @@ pub fn parse_reply(line: &str) -> Result<u16, String> {
         return Err(format!("server refused the test: {}", message.trim()));
     }
     Err(String::from("unexpected reply from the server (is it a rattcp server?)"))
+}
+
+/// One receiver bin of a diagnose probe, as a line.
+pub fn encode_sample(bin: &Bin) -> String {
+    format!("SAMPLE {} {} {} {} {} {} {} {}", bin.step, bin.index, bin.bytes, bin.packets, bin.lost, bin.dmin, bin.dmed, bin.dmax)
+}
+
+/// One step of a diagnose probe as the receiver saw it, as a line.
+pub fn encode_step(step: &StepRecv) -> String {
+    format!(
+        "STEP {} {} {} {} {} {} {} {}",
+        step.id, step.packets, step.bytes, step.first_us, step.last_us, step.lost, step.fl_bytes, step.fl_us
+    )
+}
+
+/// Eight whole numbers after `prefix`; None if the line is anything else.
+fn eight(line: &str, prefix: &str) -> Option<[u64; 8]> {
+    let rest = line.strip_prefix(prefix)?;
+    let mut values = [0u64; 8];
+    let mut count = 0;
+    for word in rest.split_ascii_whitespace() {
+        if count >= 8 {
+            return None;
+        }
+        values[count] = parse_u64(word)?;
+        count += 1;
+    }
+    if count == 8 { Some(values) } else { None }
+}
+
+pub fn parse_sample(line: &str) -> Option<Bin> {
+    let v = eight(line, "SAMPLE ")?;
+    if v[0] > 65535 {
+        return None;
+    }
+    Some(Bin { step: v[0] as u32, index: v[1], bytes: v[2], packets: v[3], lost: v[4], dmin: v[5], dmed: v[6], dmax: v[7] })
+}
+
+pub fn parse_step(line: &str) -> Option<StepRecv> {
+    let v = eight(line, "STEP ")?;
+    if v[0] > 65535 {
+        return None;
+    }
+    Some(StepRecv { id: v[0] as u32, packets: v[1], bytes: v[2], first_us: v[3], last_us: v[4], lost: v[5], fl_bytes: v[6], fl_us: v[7] })
 }
 
 fn invalid_data(message: &str) -> io::Error {

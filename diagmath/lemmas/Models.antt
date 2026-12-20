@@ -1,0 +1,43 @@
+-- Theorems about `max_residual` of specs/Models.antt: it bounds every sample, and one sample reaches it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], max, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.diagmath.specs.Models use max_residual, residual
+from native.List use elements, get_elem?
+from std.Logic use inl, inr
+
+-- No sample is farther from the line than the result.
+pub bounds_each : (rate intercept : ℕ) (samples : List (ℕ × ℕ)) (i : ℕ) (s : ℕ × ℕ)
+    → get_elem? samples i ≡ Some s
+    → residual rate intercept s ≤ max_residual rate intercept samples
+bounds_each rate intercept [] i s at = absurd (grind (elements, at))
+bounds_each rate intercept (first ∷ rest) zero s at = grind (elements, at)
+bounds_each rate intercept (first ∷ rest) (suc i) s at =
+    let here : get_elem? rest i ≡ Some s = grind (elements, at) in
+    grind (bounds_each rate intercept rest i s here)
+
+-- And the result is the residual of one of the samples, unless there are none (then it is 0).
+pub reached : (rate intercept : ℕ) (samples : List (ℕ × ℕ))
+    → (samples ≡ [])
+      ⊎ ((i : ℕ) × (s : ℕ × ℕ) × (get_elem? samples i ≡ Some s)
+          × (residual rate intercept s ≡ max_residual rate intercept samples))
+reached rate intercept [] = inl refl
+reached rate intercept (first ∷ rest) = inr (pick (reached rate intercept rest))
+  where
+    pick : ((rest ≡ [])
+            ⊎ ((i : ℕ) × (s : ℕ × ℕ) × (get_elem? rest i ≡ Some s)
+                × (residual rate intercept s ≡ max_residual rate intercept rest)))
+        → (i : ℕ) × (s : ℕ × ℕ) × (get_elem? (first ∷ rest) i ≡ Some s)
+            × (residual rate intercept s ≡ max_residual rate intercept (first ∷ rest))
+    pick (inl none) = (zero, first, grind (elements), grind (none))
+    pick (inr found) = split dec
+      where
+        dec : (max_residual rate intercept rest ≤ residual rate intercept first)
+              ⊎ (residual rate intercept first < max_residual rate intercept rest)
+        dec = omega
+        split : ((max_residual rate intercept rest ≤ residual rate intercept first)
+                 ⊎ (residual rate intercept first < max_residual rate intercept rest))
+            → (i : ℕ) × (s : ℕ × ℕ) × (get_elem? (first ∷ rest) i ≡ Some s)
+                × (residual rate intercept s ≡ max_residual rate intercept (first ∷ rest))
+        split (inl head) = (zero, first, grind (elements), grind (head))
+        split (inr tail) = (suc found.0, found.1, grind (elements, found.2), grind (tail, found.3))

@@ -1,6 +1,8 @@
 # rattcp throughput diagnosis: what the maths can establish, and what Rattle adds
 
-> Design study, 2026-12-20. Nothing here is implemented yet. It was written by a
+> Design study, 2026-12-20. `rattcp --diagnose` now implements section 5; what
+> changed on the way, and what was left out, is in "Calibration notes" at the end.
+> The study itself is unchanged below and describes the state before that. It was written by a
 > research agent: items marked [SRC] were checked against the cited source by that
 > agent, [LOCAL] against code or headers on the build host, [INF] is inference or
 > proposal, [UNVERIFIED] could not be confirmed. Thresholds are proposals that
@@ -466,6 +468,67 @@ The `tc police` and `tbf` parameters above are from memory of the man pages; che
 - "BBRv2/v3 dropped policer detection" rests on its absence from the code and the draft, not an author statement.
 - The thresholds in 2.4 and the wording in 5.3 are my proposals and need calibrating against the test matrix.
 - I did not check whether the rattcp client accepts trailing fields on the `OK` line.
+
+## Calibration notes (implementation, 2026-12-20)
+
+What `rattcp --diagnose` does differently from the proposal above, and why. The
+only ground truth so far is `tools/diagtest` (Linux `tc` in network namespaces on
+one host); nothing here has been calibrated against real network equipment.
+
+**Thresholds as built** (constants at the top of `src/diag.rs`):
+
+| Test | Proposal | As built | Why |
+|---|---|---|---|
+| Attribution | dominant at 0.5 | same | |
+| Host limit | "CPU near 100%" | 85% of a core on either host, or RTT under 500 us with no loss above 1 Gbit/s | The second catches loopback and veth paths where neither side quite saturates. |
+| "Limited" step | not defined | delivered below 95% of offered | Needed to decide which steps the tests run over. |
+| T1 slope | bootstrap interval includes 0, excludes 0.1 | least-squares slope of 100 ms delivered rate on offered rate, interval of two standard errors; flat if the upper end is below 0.1 or the slope is within 0.05 of 0; also requires the 100 ms rates to vary by under 12% | No bootstrap: the closed form is enough at 25 points a step and costs nothing. The 12% is the proposal's "10-15%" variable-link figure. |
+| T2 loss | within 2 points | same, over the clamped region only (from the first loss) | Before the first loss a policer is still spending its burst, which is not the steady state the formula describes. |
+| T3 linearity | residual against a baseline band | residual reported in datagrams; not used as a gate | On the test bed a tbf shaper's residual is tens of datagrams (it releases in bursts), a policer's about one; a single threshold would have been tuned to one host. Reported as evidence only. |
+| T4 burst | agree => saturated | agree within 20% (or 8 kB) | |
+| T4 "has a burst" | not defined | at least 32 kB and at least 5 ms at the enforced rate | Below that it is called shallow, as the proposal's indistinguishability argument requires. |
+| T5 queueing | max(5 ms, 3 x baseline MAD), and the delay ramps at (offered - rate)/rate | max(5 ms, 3 x baseline MAD) only; delay taken from the last step | The ramp is over within one 2.5 s step for realistic queues, so the plateau is what is measured. The ramp slope is not checked. |
+| T6 dispersion | chi-square test | computed for the fastest step and printed; not used as a gate | It separates a limiter from random loss, which T1/T2 already do. |
+| T7 passive | supporting only | same; straightness within 5% of the bytes moved | |
+| Loss model | 10 events | same; "consistent" when measured is 0.4 to 2.5 times the larger of Mathis and CUBIC | PFTK is not implemented (timeouts are counted and printed instead). |
+
+**Rules added during calibration:**
+
+1. *Second, higher probe.* If TCP is retransmitting (0.1% or more) but nothing
+   limited the first probe, a second runs at 3, 4.2 and 6 times the TCP rate.
+   TCP under a small-burst policer sat at 35-40% of the policed rate on the test
+   bed, so twice its rate never reached the ceiling.
+2. *Shared bottleneck by standing queue.* A flat ceiling with 5 ms or more of
+   delay already present at sub-ceiling rates, and one TCP flow reaching under
+   60% of the ceiling, is called congestion. The proposal's T1 (delivered rises
+   with offered) did not fire against two competing TCP flows: unresponsive UDP
+   pushes them off the link, so delivered rate is flat at capacity.
+   When the probe never reaches the capacity at all (TCP squeezed to a tenth of
+   the link), the same standing queue plus a TCP round-trip time 15% or more
+   above its minimum gives congestion at "consistent" confidence, with no rate.
+3. *Loss without a ceiling.* If the probe itself loses 0.1% or more at rates the
+   path otherwise carries and TCP is retransmitting, the verdict is loss-limited
+   even when the models do not fit (bursty loss, timeouts). Loss taking the same
+   share at every offered rate (within 2 points) is called loss, not congestion.
+4. *Order of phases.* The baseline UDP probe runs first, so that an older
+   server is found by a probe it can abandon at once.
+
+**Not built:** reverse-direction diagnosis and the `sched=` key (5.4 item 3);
+receiver-side TCP_INFO (5.1); a server-side rate cap (the server has an on/off
+switch only); PFTK; bootstrap intervals; the changepoint tests of T4; repeats of
+the over-rate steps. `rttvar`, `snd_ssthresh`, `delivered`, `reord_seen` and
+the app-limited bit are not read, because no test uses them.
+
+**Found wrong or different in the proposal:**
+
+- 5.4 item 1: today's client does *not* tolerate text after the port, so the
+  confirmation is sent only in reply to a request carrying `diag=1`. No version
+  bump was needed.
+- 5.5: `tc police` needs `mtu` above the packet size or it drops everything;
+  the harness uses `mtu 2k`. `tbf` counts the Ethernet header, so `tbf rate
+  50mbit` passes 49.44 Mbit/s of IP packets at 1200-byte payloads.
+- 2.4 T1 against cross traffic: see rule 2.
+- Rates are reported at the IP layer; the proposal did not say which layer.
 
 ## Sources
 

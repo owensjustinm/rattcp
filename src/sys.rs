@@ -13,6 +13,7 @@ use std::os::linux;
 use std::signal::Signals;
 use std::time::{Duration, Instant};
 
+use crate::diag::TcpSample;
 use crate::model::Config;
 
 const AF_INET: u32 = 2;
@@ -404,6 +405,90 @@ pub fn tcp_info(fd: u32) -> Option<TcpInfo> {
         rtt_us: u32_at(&info, TI_RTT),
         mss: u32_at(&info, TI_SND_MSS),
     })
+}
+
+fn wide_at(bytes: &[u8; 512], offset: usize) -> u64 {
+    u32_at(bytes, offset) | (u32_at(bytes, offset + 4) << 32)
+}
+
+/// The wider reading of `struct tcp_info` that `--diagnose` analyses. Each field is
+/// taken only if the kernel filled the structure that far (older kernels return a
+/// shorter one); the rest stay 0. `filled` says how far it went.
+pub fn tcp_sample(fd: u32, t_us: u64) -> Option<TcpSample> {
+    let mut info = [0u8; 512];
+    let mut size = [0u8, 2, 0, 0];
+    if linux::getsockopt_tcp_info(fd, SOL_TCP, TCP_INFO, &mut info, &mut size) < 0 {
+        return None;
+    }
+    let filled = u32::from_le_bytes(size) as usize;
+    if filled < TI_NEEDED || filled > 512 {
+        return None;
+    }
+    let mut s = TcpSample::new();
+    s.t_us = t_us;
+    s.filled = filled as u64;
+    s.ca_state = info[1] as u64;
+    s.mss = u32_at(&info, TI_SND_MSS);
+    s.rtt_us = u32_at(&info, TI_RTT);
+    s.cwnd = u32_at(&info, TI_SND_CWND);
+    s.total_retrans = u32_at(&info, TI_TOTAL_RETRANS);
+    // (offset, size) of each later field, checked against what was filled.
+    if filled >= 112 {
+        s.pacing_rate = wide_at(&info, 104);
+    }
+    if filled >= 120 {
+        s.max_pacing_rate = wide_at(&info, 112);
+    }
+    if filled >= 128 {
+        s.bytes_acked = wide_at(&info, 120);
+    }
+    if filled >= 152 {
+        s.notsent = u32_at(&info, 144);
+        s.min_rtt_us = u32_at(&info, 148);
+    }
+    if filled >= 160 {
+        s.data_segs_out = u32_at(&info, 156);
+    }
+    if filled >= 168 {
+        s.delivery_rate = wide_at(&info, 160);
+    }
+    if filled >= 192 {
+        s.busy_us = wide_at(&info, 168);
+        s.rwnd_us = wide_at(&info, 176);
+        s.sndbuf_us = wide_at(&info, 184);
+    }
+    if filled >= 216 {
+        s.bytes_retrans = wide_at(&info, 208);
+    }
+    if filled >= 220 {
+        s.dsack_dups = u32_at(&info, 216);
+    }
+    if filled >= 232 {
+        s.snd_wnd = u32_at(&info, 228);
+    }
+    if filled >= 242 {
+        s.total_rto = (info[240] as u64) | ((info[241] as u64) << 8);
+    }
+    Some(s)
+}
+
+/// The name of the socket's congestion control algorithm ("cubic", "bbr"), or "".
+/// std has no wrapper for this option, so the TCP_INFO one carries it (it passes
+/// level, name and buffer straight to getsockopt; see the note on TOS above).
+pub fn tcp_congestion(fd: u32) -> String {
+    let mut name = [0u8; 16];
+    let mut size = [16u8, 0, 0, 0];
+    let mut out = String::new();
+    if linux::getsockopt_tcp_info(fd, SOL_TCP, TCP_CONGESTION, &mut name, &mut size) < 0 {
+        return out;
+    }
+    for byte in name.iter() {
+        if *byte == 0 || !byte.is_ascii_graphic() {
+            break;
+        }
+        out.push(*byte as char);
+    }
+    out
 }
 
 /// (cols, rows) of the terminal on stdout, or (80, 24).

@@ -37,6 +37,8 @@ pub enum Parsed {
     Run(Config),
     Help,
     Version,
+    /// `--selftest-diag`: run the diagnosis arithmetic on synthetic traffic.
+    SelfTest,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,10 @@ enum Opt {
     Congestion,
     Tui,
     Plain,
+    Diagnose,
+    DiagnoseMaxRate,
+    NoDiagnose,
+    SelfTest,
     Help,
     Version,
 }
@@ -110,6 +116,10 @@ fn long_opt(name: &str) -> Option<Opt> {
         "congestion" => Some(Opt::Congestion),
         "tui" => Some(Opt::Tui),
         "plain" => Some(Opt::Plain),
+        "diagnose" => Some(Opt::Diagnose),
+        "diagnose-max-rate" => Some(Opt::DiagnoseMaxRate),
+        "no-diagnose" => Some(Opt::NoDiagnose),
+        "selftest-diag" => Some(Opt::SelfTest),
         "help" => Some(Opt::Help),
         "version" => Some(Opt::Version),
         _ => None,
@@ -128,6 +138,7 @@ fn takes_value(opt: Opt) -> bool {
         | Opt::CtlPort
         | Opt::Tos
         | Opt::Mss
+        | Opt::DiagnoseMaxRate
         | Opt::Congestion => true,
         _ => false,
     }
@@ -290,6 +301,9 @@ fn apply_flag(st: &mut State, opt: Opt) -> Result<Option<Parsed>, String> {
         Opt::NoDelay => st.cfg.nodelay = true,
         Opt::Tui => st.cfg.ui = UiMode::Tui,
         Opt::Plain => st.cfg.ui = UiMode::Plain,
+        Opt::Diagnose => st.cfg.diag = true,
+        Opt::NoDiagnose => st.cfg.no_diag = true,
+        Opt::SelfTest => return Ok(Some(Parsed::SelfTest)),
         Opt::Help => return Ok(Some(Parsed::Help)),
         Opt::Version => return Ok(Some(Parsed::Version)),
         _ => return Err(String::from("internal error: option needs a value")),
@@ -332,6 +346,13 @@ fn apply_value(st: &mut State, opt: Opt, label: &str, value: &str) -> Result<(),
             st.cfg.mss = check_mss(n)?;
         }
         Opt::Congestion => st.cfg.congestion = check_congestion(value)?,
+        Opt::DiagnoseMaxRate => {
+            let bps = need(units::parse_rate(value), label, value, "a rate such as 500m or 1g")?;
+            if bps < 100_000 {
+                return Err(String::from("--diagnose-max-rate must be at least 100k"));
+            }
+            st.cfg.diag_cap = bps;
+        }
         _ => return Err(format!("option '{}' takes no value", label)),
     }
     Ok(())
@@ -363,7 +384,26 @@ fn finish(st: State) -> Result<Parsed, String> {
         if st.host.is_some() {
             return Err(String::from("HOST is not allowed with -S (the server listens on all addresses)"));
         }
+        if cfg.diag {
+            return Err(String::from("--diagnose is run from the client; a server takes its probes unless started with --no-diagnose"));
+        }
         return Ok(Parsed::Run(server_config(&cfg)));
+    }
+    if cfg.no_diag {
+        return Err(String::from("--no-diagnose applies only to the server (-S)"));
+    }
+    if cfg.diag {
+        if cfg.reverse {
+            return Err(String::from(
+                "--diagnose tests the client-to-server direction only: to diagnose the other direction, run rattcp -S here and rattcp --diagnose on the other host",
+            ));
+        }
+        if cfg.udp {
+            return Err(String::from("--diagnose runs its own TCP and UDP probes: leave out -u"));
+        }
+        if st.rate.is_some() && st.rate != Some(0) {
+            return Err(String::from("--diagnose cannot be combined with -R (a rate limit of your own would be the thing it finds)"));
+        }
     }
     cfg.host = match st.host {
         Some(h) => h,
@@ -396,6 +436,7 @@ fn server_config(given: &Config) -> Config {
     cfg.ctl_port = given.ctl_port;
     cfg.data_port = given.data_port;
     cfg.ui = given.ui;
+    cfg.no_diag = given.no_diag;
     cfg
 }
 
@@ -568,6 +609,7 @@ pub fn usage() -> String {
 USAGE:
     rattcp -S [-1] [-P PORT] [-p PORT] [--tui|--plain]     run a server
     rattcp [OPTIONS] HOST                                  run a test against HOST
+    rattcp --diagnose [OPTIONS] HOST                       say what limits throughput to HOST
 
 MODES:
     -S, --server             Run as a server; test parameters come from each client
@@ -593,6 +635,18 @@ TCP / IP OPTIONS (client):
     -M, --mss MSS            TCP maximum segment size (88..=65495)
     -C, --congestion NAME    TCP congestion control, e.g. cubic or bbr
 
+DIAGNOSIS:
+        --diagnose           Client: run about a minute of TCP and UDP probes towards HOST
+                             and report what limits throughput (window, buffer, host,
+                             a policer-like limit, a rate-limited queue, loss, ...).
+                             Client-to-server only; -w, -l, -M, -c, -C apply to its TCP
+                             probes. It sends UDP above the measured rate on purpose:
+                             use it only on networks you are allowed to test. The server must
+                             keep running between probes (not -1).
+        --diagnose-max-rate RATE
+                             The most any UDP probe may offer (default 1g)
+        --no-diagnose        Server: refuse diagnose probes
+
 PORTS:
     -P, --ctl-port PORT      Control port (default {})
     -p, --port PORT          Data port (default {}); the server's choice wins
@@ -614,7 +668,8 @@ EXAMPLES:
     rattcp -w 4m -N 4 server        4 streams with 4 MiB socket buffers
     rattcp -r -T 30 server          server sends for 30 s
     rattcp -u -R 100m server        UDP at 100 Mbit/s per stream
-    rattcp -u -l 8000 -R 1g server  UDP, 8000-byte datagrams, 1 Gbit/s",
+    rattcp -u -l 8000 -R 1g server  UDP, 8000-byte datagrams, 1 Gbit/s
+    rattcp --diagnose server        what is limiting throughput to server?",
         VERSION, MAX_STREAMS, DEFAULT_CTL_PORT, DEFAULT_DATA_PORT
     )
 }

@@ -1,0 +1,24 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌∷◌
+
+-- The Mathis model. With MSS in bytes, RTT in microseconds and a loss-event probability of
+-- events / packets, the rate in bits per second is
+--     8 * mss * 10^6 / rtt * sqrt (3 / 2) * sqrt (packets / events)
+-- and its square is mathis_top / mathis_bottom, an exact fraction of natural numbers.
+abbrev pub mathis_top : ℕ → ℕ → ℕ
+mathis_top mss packets = 96000000000000 * mss * mss * packets
+
+abbrev pub mathis_bottom : ℕ → ℕ → ℕ
+mathis_bottom rtt events = events * rtt * rtt
+
+-- How far a sample (microseconds, bytes) is from the line intercept + rate * t, where rate is in
+-- bytes per second. Both sides are scaled by 10^6, so the unit is a millionth of a byte.
+abbrev pub residual : ℕ → ℕ → ℕ × ℕ → ℕ
+residual rate intercept s =
+  (s.1 * 1000000 - (intercept * 1000000 + rate * s.0)) + ((intercept * 1000000 + rate * s.0) - s.1 * 1000000)
+
+-- The largest residual of a list of samples, and 0 for none.
+abbrev pub max_residual : ℕ → ℕ → List (ℕ × ℕ) → ℕ
+max_residual rate intercept [] = 0
+max_residual rate intercept (s ∷ rest) = max (residual rate intercept s) (max_residual rate intercept rest)

@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Proved: the build fails unless every contract, invariant and lemma checks.
+rattle_library(name = "diagmath")
+
+# Runs the #[test] functions of src/tests.rt, one process each.
+rattle_test(
+    name = "diagmath_test",
+    size = "small",
+    crate = ":diagmath",
+)

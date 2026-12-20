@@ -37,6 +37,8 @@ pub struct Info {
 /// Where output goes: a redrawn dashboard, or plain lines.
 pub struct Ui {
     pub tui: bool,
+    /// Print nothing: a diagnosis reports its probes itself.
+    pub quiet: bool,
     color: bool,
     entered: bool,
     frame: String,
@@ -50,7 +52,7 @@ impl Ui {
             UiMode::Auto => sys::stdout_is_tty(),
         };
         let color = tui && std::env::var("NO_COLOR").is_err();
-        Ui { tui, color, entered: false, frame: String::with_capacity(8192) }
+        Ui { tui, quiet: false, color, entered: false, frame: String::with_capacity(8192) }
     }
 
     /// Redraws the dashboard. Does nothing in plain mode.
@@ -460,11 +462,12 @@ pub fn watch(
             return true;
         }
         let snapshot = sampler.sample(shared, info, "running");
-        if !headed {
+        if !headed && !ui.quiet {
             println!("{}", report::header(&snapshot));
             headed = true;
         }
-        if ui.tui {
+        if ui.quiet {
+        } else if ui.tui {
             ui.draw(&snapshot);
         } else if let Some(line) = sampler.interval_line(&snapshot, info, false) {
             println!("{}", line);
@@ -491,6 +494,9 @@ pub fn finish(
     let mut snapshot = sampler.sample(shared, info, "done");
     snapshot.remote = remote;
     snapshot.note = note;
+    if ui.quiet {
+        return snapshot;
+    }
     if ui.tui {
         ui.draw(&snapshot);
         ui.close();

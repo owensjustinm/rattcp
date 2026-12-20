@@ -5,6 +5,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::diag::{Bin, Step, StepRecv, StepSent, TcpSample};
+
 pub const VERSION: &str = "0.1.0";
 pub const DEFAULT_CTL_PORT: u16 = 5100;
 pub const DEFAULT_DATA_PORT: u16 = 5101;
@@ -45,6 +47,16 @@ pub struct Config {
     /// TCP congestion control algorithm. Empty leaves it alone.
     pub congestion: String,
     pub ui: UiMode,
+    /// A `--diagnose` run (client), or a probe that is part of one (request).
+    pub diag: bool,
+    /// Server: refuse diagnose probes.
+    pub no_diag: bool,
+    /// The most any UDP probe of a diagnosis may offer, bits per second.
+    pub diag_cap: u64,
+    /// A stepped UDP probe: the sender follows these instead of `rate_bps`.
+    pub steps: Vec<Step>,
+    /// Keep the test off the screen (the diagnosis prints its own lines).
+    pub quiet: bool,
 }
 
 impl Config {
@@ -68,6 +80,11 @@ impl Config {
             mss: 0,
             congestion: String::new(),
             ui: UiMode::Auto,
+            diag: false,
+            no_diag: false,
+            diag_cap: 1_000_000_000,
+            steps: Vec::new(),
+            quiet: false,
         }
     }
 }
@@ -146,17 +163,43 @@ pub struct Shared {
     pub stop: AtomicBool,
     pub streams: Vec<StreamStat>,
     pub error: Mutex<Option<String>>,
+    /// Record the extra measurements of a diagnose probe (stream 0 only).
+    pub diag: bool,
+    pub data: Mutex<DiagData>,
+}
+
+/// What a diagnose probe records beyond the ordinary counters.
+pub struct DiagData {
+    /// The sender's TCP_INFO readings, about every 20 ms.
+    pub tcp: Vec<TcpSample>,
+    /// The congestion control algorithm in use, if it could be read.
+    pub congestion: String,
+    /// What a stepped UDP sender sent in each step.
+    pub sent: Vec<StepSent>,
+    /// What a UDP receiver saw: 10 ms bins and one summary per step.
+    pub bins: Vec<Bin>,
+    pub steps: Vec<StepRecv>,
+}
+
+impl DiagData {
+    pub fn new() -> DiagData {
+        DiagData { tcp: Vec::new(), congestion: String::new(), sent: Vec::new(), bins: Vec::new(), steps: Vec::new() }
+    }
 }
 
 impl Shared {
     pub fn new(streams: usize) -> Shared {
+        Shared::with_diag(streams, false)
+    }
+
+    pub fn with_diag(streams: usize, diag: bool) -> Shared {
         let mut list = Vec::with_capacity(streams);
         let mut i = 0;
         while i < streams {
             list.push(StreamStat::new());
             i += 1;
         }
-        Shared { epoch: Instant::now(), stop: AtomicBool::new(false), streams: list, error: Mutex::new(None) }
+        Shared { epoch: Instant::now(), stop: AtomicBool::new(false), streams: list, error: Mutex::new(None), diag, data: Mutex::new(DiagData::new()) }
     }
 
     /// Microseconds from `epoch` to `now`, at least 1 (0 means "not yet" in the stream stats).

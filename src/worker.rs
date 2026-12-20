@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::diag::{Collector, Step, StepSent, TcpSample};
 use crate::model::{Shared, StreamStat, UDP_HEADER};
 use crate::sys;
 
@@ -24,6 +25,10 @@ const EAGAIN: i32 = 11;
 /// How long a blocking socket call may wait before the loop looks at `stop` again.
 const POLL_MS: u64 = 200;
 const INFO_EVERY_MS: u64 = 100;
+/// The gap between the wide TCP_INFO readings of a diagnose probe.
+const DIAG_EVERY_MS: u64 = 20;
+/// The most of them kept (20 minutes' worth).
+const DIAG_SAMPLES: usize = 60_000;
 /// Smallest pacing sleep worth taking.
 const MIN_SLEEP_US: u128 = 50;
 /// Longest single pacing sleep, so `stop` is still noticed promptly.
@@ -191,6 +196,14 @@ pub fn tcp_send(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
     let pacing = rate_bps != 0;
     let mut next_info = later(Instant::now(), INFO_EVERY_MS);
     let mut started = false;
+    // A diagnose probe keeps a series of wide TCP_INFO readings for its first stream.
+    let tracing = shared.diag && index == 0;
+    let mut trace: Vec<TcpSample> = Vec::new();
+    let mut next_trace = Instant::now();
+    if tracing {
+        // Shorter waits in a stalled write, so the series has no long holes.
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(DIAG_EVERY_MS)));
+    }
 
     loop {
         if shared.stopped() {
@@ -203,6 +216,12 @@ pub fn tcp_send(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
         if now >= next_info {
             store_info(stat, fd);
             next_info = later(now, INFO_EVERY_MS);
+        }
+        if tracing && started && now >= next_trace && trace.len() < DIAG_SAMPLES {
+            if let Some(sample) = sys::tcp_sample(fd, micros_since(now, start)) {
+                trace.push(sample);
+            }
+            next_trace = later(now, DIAG_EVERY_MS);
         }
         if pacing && !pacer.wait(now, &*shared, deadline) {
             break;
@@ -239,6 +258,15 @@ pub fn tcp_send(mut stream: TcpStream, shared: Arc<Shared>, index: usize, buflen
 
     // The data ended with the last write, before the shutdown.
     stat.mark_finished(shared.micros());
+    if tracing {
+        if let Some(sample) = sys::tcp_sample(fd, micros_since(Instant::now(), start)) {
+            trace.push(sample);
+        }
+        if let Ok(mut data) = shared.data.lock() {
+            data.tcp = trace;
+            data.congestion = sys::tcp_congestion(fd);
+        }
+    }
     let _ = stream.shutdown(Shutdown::Write);
     store_info(stat, fd);
     stat.mark_done();
@@ -421,6 +449,122 @@ pub fn udp_send(socket: UdpSocket, target: Option<SocketAddr>, shared: Arc<Share
     stat.mark_done();
 }
 
+/// Waits `micros`, looking at `stop` every 50 ms. False if the test stopped.
+fn quiet_wait(shared: &Shared, micros: u64) -> bool {
+    let begun = Instant::now();
+    loop {
+        if shared.stopped() {
+            return false;
+        }
+        let gone = micros_since(Instant::now(), begun);
+        if gone >= micros {
+            return true;
+        }
+        let left = micros - gone;
+        thread::sleep(Duration::from_micros(if left > 50_000 { 50_000 } else { left }));
+    }
+}
+
+/// A diagnose probe's sender: follows `steps` one after another on one socket, with
+/// one run of sequence numbers, so whatever limits the path sees one continuous
+/// flow. A step at rate 0 is silence. Each datagram carries its step's number
+/// (1, 2, ..) in header bytes 2 and 3. Records what each step sent in
+/// `shared.data.sent`, then sends the FINs.
+pub fn udp_send_steps(socket: UdpSocket, shared: Arc<Shared>, buflen: usize, steps: Vec<Step>, start: Instant) {
+    let stat = match shared.streams.get(0) {
+        Some(stat) => stat,
+        None => return,
+    };
+    let fd = sys::fd_of(&socket);
+    store_buffers(stat, fd);
+    let size = if buflen < UDP_HEADER { UDP_HEADER } else { buflen };
+    let mut buffer = vec![0u8; size];
+    fill_pattern(&mut buffer);
+    let mut sequence: u64 = 0;
+    let mut sent: Vec<StepSent> = Vec::with_capacity(steps.len());
+    let mut id: u32 = 0;
+    let mut alive = true;
+
+    for step in steps.iter() {
+        id += 1;
+        if !alive || shared.stopped() {
+            break;
+        }
+        if step.rate_bps == 0 {
+            alive = quiet_wait(&*shared, step.micros);
+            continue;
+        }
+        let began = Instant::now();
+        let deadline = began.checked_add(Duration::from_micros(step.micros));
+        let mut pacer = Pacer::new(step.rate_bps);
+        let mut record = StepSent { id, rate_bps: step.rate_bps, packets: 0, bytes: 0, micros: 0 };
+        loop {
+            if shared.stopped() {
+                alive = false;
+                break;
+            }
+            let now = Instant::now();
+            if is_past(now, deadline) {
+                break;
+            }
+            if !pacer.wait(now, &*shared, deadline) {
+                break;
+            }
+            write_header(&mut buffer, KIND_DATA, 0, sequence, micros_since(now, start));
+            buffer[2] = ((id >> 8) & 0xff) as u8;
+            buffer[3] = (id & 0xff) as u8;
+            match socket.send(&buffer) {
+                Ok(count) => {
+                    if sequence == 0 {
+                        stat.mark_started(shared.micros_at(now));
+                    }
+                    stat.bytes.fetch_add(count as u64, Ordering::Relaxed);
+                    stat.packets.fetch_add(1, Ordering::Relaxed);
+                    sequence = sequence.wrapping_add(1);
+                    pacer.sent(count);
+                    record.packets += 1;
+                    record.bytes = record.bytes.saturating_add(count as u64);
+                }
+                Err(error) => {
+                    let code = error.raw_os_error();
+                    let kind = error.kind();
+                    if code == Some(ENOBUFS) || code == Some(EAGAIN) || kind == io::ErrorKind::WouldBlock {
+                        thread::sleep(Duration::from_micros(100));
+                        continue;
+                    }
+                    if kind == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if !shared.stopped() {
+                        shared.fail(format!("UDP probe send: {error}"));
+                    }
+                    alive = false;
+                    break;
+                }
+            }
+        }
+        // The step lasted as long as it was given, unless it was cut short.
+        let ran = micros_since(Instant::now(), began);
+        record.micros = if ran < step.micros { ran } else { step.micros };
+        sent.push(record);
+    }
+
+    stat.mark_finished(shared.micros());
+    if let Ok(mut data) = shared.data.lock() {
+        data.sent = sent;
+    }
+    let mut fins = 0;
+    while fins < FIN_COUNT {
+        write_header(&mut buffer, KIND_FIN, 0, sequence, micros_since(Instant::now(), start));
+        let _ = socket.send(&buffer);
+        fins += 1;
+        if fins < FIN_COUNT {
+            thread::sleep(Duration::from_millis(FIN_GAP_MS));
+        }
+    }
+    stat.mark_done();
+}
+
 /// A receiver's private view of one stream, for loss and jitter.
 struct Track {
     seen: bool,
@@ -492,6 +636,8 @@ pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buf
         i += 1;
     }
     let base = Instant::now();
+    // A diagnose probe: also reduce stream 0's datagrams to bins and steps.
+    let mut collector = if shared.diag { Some(Collector::new()) } else { None };
 
     loop {
         if shared.stopped() || finished(&*shared, only) {
@@ -559,6 +705,12 @@ pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buf
         let arrived = Instant::now();
         let arrival_us = micros_since(arrived, base);
         let at_us = shared.micros_at(arrived);
+        if id == 0 {
+            if let Some(collector) = collector.as_mut() {
+                let step = ((buffer[2] as u32) << 8) | (buffer[3] as u32);
+                collector.packet(step, sequence, arrival_us, sent_us, length as u64);
+            }
+        }
         stat.mark_started(at_us);
         track.last_us = at_us;
         stat.bytes.fetch_add(length as u64, Ordering::Relaxed);
@@ -585,6 +737,13 @@ pub fn udp_recv(socket: UdpSocket, shared: Arc<Shared>, only: Option<usize>, buf
         track.seen = true;
     }
 
+    if let Some(collector) = collector {
+        let (bins, steps) = collector.finish();
+        if let Ok(mut data) = shared.data.lock() {
+            data.bins = bins;
+            data.steps = steps;
+        }
+    }
     match only {
         Some(index) => {
             if let Some(stat) = shared.streams.get(index) {

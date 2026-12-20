@@ -1,0 +1,6 @@
+# The options of Rattle's own .bazelrc that apply to a module outside its folder.
+build --incompatible_strict_action_env
+build --sandbox_default_allow_network=false
+build --keep_going
+test --test_output=errors
+test --test_timeout=600,1800,10800,10800

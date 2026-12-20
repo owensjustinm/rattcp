@@ -1,0 +1,7 @@
+-- What the contracts in src/lib.rt mean. A clause there writes `specs.NAME` for a name below.
+
+pub mod Bucket
+pub from Bucket use *
+pub mod Models
+pub from Models use *
+pub mod Lemmas

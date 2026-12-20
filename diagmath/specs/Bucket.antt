@@ -1,0 +1,42 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, length, min, refl, true,
+    ℕ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- A token bucket. Tokens are bytes; `rate` is bytes per second; time is in microseconds.
+
+-- The tokens earned in `dt` microseconds, rounded down to a whole byte.
+abbrev pub earned : ℕ → ℕ → ℕ
+earned rate dt = rate * dt / 1000000
+
+-- The level after the refill, which stops at the burst size.
+abbrev pub refilled : ℕ → ℕ → ℕ → ℕ → ℕ
+refilled tokens burst rate dt = min burst (tokens + earned rate dt)
+
+-- A packet passes if the refilled bucket holds at least its size.
+abbrev pub passes : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+passes tokens burst rate dt size = leb size (refilled tokens burst rate dt)
+
+-- The tokens left: a packet that passes takes its size, one that is dropped takes none.
+abbrev pub tokens_after : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+tokens_after tokens burst rate dt size =
+  cond (passes tokens burst rate dt size) (refilled tokens burst rate dt - size) (refilled tokens burst rate dt)
+
+-- A run of packets, each given as (microseconds since the one before, size in bytes).
+
+-- The bytes that pass, starting from `tokens`.
+abbrev pub bytes_passed : ℕ → ℕ → ℕ → List (ℕ × ℕ) → ℕ
+bytes_passed tokens burst rate [] = 0
+bytes_passed tokens burst rate (p ∷ rest) =
+  cond (passes tokens burst rate p.0 p.1) p.1 0
+    + bytes_passed (tokens_after tokens burst rate p.0 p.1) burst rate rest
+
+-- The tokens earned over the run, each gap rounded down by itself.
+abbrev pub earned_over : ℕ → List (ℕ × ℕ) → ℕ
+earned_over rate [] = 0
+earned_over rate (p ∷ rest) = earned rate p.0 + earned_over rate rest
+
+-- The run's length in microseconds.
+abbrev pub duration : List (ℕ × ℕ) → ℕ
+duration [] = 0
+duration (p ∷ rest) = p.0 + duration rest

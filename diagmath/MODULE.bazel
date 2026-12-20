@@ -1,0 +1,12 @@
+"""diagmath: proved arithmetic kernels for rattcp's throughput diagnosis.
+
+An out-of-tree Bazel module that uses Rattle's rules (pattern: rattle/tests/outside).
+"""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # EDIT THIS, or run ./check.sh, which overrides it from RATTLE_HOME: the rattle/
+    # folder of your Rattle checkout (it holds MODULE.bazel, library/ and build/rattle).
+    path = "/path/to/rattle-checkout/rattle",
+)

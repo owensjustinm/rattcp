@@ -1,6 +1,6 @@
 //! The server: waits for clients on the control port and runs one test at a time.
 
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::linux;
 use std::signal::Signals;
@@ -130,6 +130,16 @@ fn session(
     };
     cfg.data_port = base.data_port;
     cfg.interval = base.interval;
+    if cfg.diag {
+        if base.no_diag {
+            refuse(&control, "this server does not take --diagnose probes (it was started with --no-diagnose)");
+            return false;
+        }
+        if cfg.reverse {
+            refuse(&control, "a diagnose probe must be sent by the client (run --diagnose from the other end)");
+            return false;
+        }
+    }
 
     let carrier = match open_carrier(&control, peer, &cfg, ipv6) {
         Ok(carrier) => carrier,
@@ -140,7 +150,7 @@ fn session(
     };
 
     // The shared clock starts once the data sockets are open, just before the workers.
-    let shared = Arc::new(Shared::new(cfg.streams));
+    let shared = Arc::new(Shared::with_diag(cfg.streams, cfg.diag));
     let sends = cfg.reverse;
     let start = shared.epoch;
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::with_capacity(cfg.streams);
@@ -242,6 +252,9 @@ fn session(
         sndbuf: snapshot.sndbuf,
         rcvbuf: snapshot.rcvbuf,
     };
+    if cfg.diag && cfg.udp {
+        send_samples(&control, &shared);
+    }
     let _ = proto::write_line(&control, proto::encode_result(&result).as_str());
     if let Some(message) = failure {
         println!("rattcp: {}", message);
@@ -249,10 +262,30 @@ fn session(
     interrupted
 }
 
+/// A diagnose probe: what the receiver saw, step by step and bin by bin, ahead of the
+/// result line. At most `diag::MAX_BINS` lines of about 40 bytes each.
+fn send_samples(control: &TcpStream, shared: &Shared) {
+    let _ = control.set_write_timeout(Some(Duration::from_secs(SETUP_SECONDS)));
+    let mut text = String::new();
+    if let Ok(data) = shared.data.lock() {
+        for step in data.steps.iter() {
+            text.push_str(proto::encode_step(step).as_str());
+            text.push('\n');
+        }
+        for bin in data.bins.iter() {
+            text.push_str(proto::encode_sample(bin).as_str());
+            text.push('\n');
+        }
+    }
+    let mut writer: &TcpStream = control;
+    let _ = writer.write_all(text.as_bytes());
+}
+
 /// Opens the data port, tells the client to go ahead, and waits for its streams.
 fn open_carrier(control: &TcpStream, peer: SocketAddr, cfg: &Config, ipv6: bool) -> Result<Carrier, String> {
     let local = sys::wildcard(cfg.data_port, ipv6);
-    let go_ahead = format!("OK {}", cfg.data_port);
+    // Only a request that asked gets the extra word: older clients take nothing after the port.
+    let go_ahead = if cfg.diag { format!("OK {} diag=1", cfg.data_port) } else { format!("OK {}", cfg.data_port) };
     if cfg.udp {
         let socket = match sys::udp_bind(local, cfg) {
             Ok(socket) => socket,

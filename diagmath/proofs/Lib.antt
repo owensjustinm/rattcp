@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.diagmath.crate.needs use
+    mathis_rate_bps-returns-clause-lower-goal, mathis_rate_bps-returns-clause-upper-goal
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.Nat use div-mul-le_self, lt-div-mul-add, mul-le-mul_right, mul-pos
+
+pub ruleset default_tactic = (auto)
+
+-- root² ≤ top / bottom, so root² · bottom ≤ (top / bottom) · bottom ≤ top.
+pub mathis_rate_bps-returns-clause-lower {𝓁} : mathis_rate_bps-returns-clause-lower-goal {𝓁}
+mathis_rate_bps-returns-clause-lower known =
+    let root = known.isqrt-root.result in
+    let top = known.top.result in
+    let bottom = known.bottom.result in
+    let scaled : root * root * bottom ≤ top / bottom * bottom =
+          mul-le-mul_right bottom known.isqrt-root.ensures.value.0 in
+    grind only (scaled, div-mul-le_self top bottom, known.top.is, known.bottom.is, known.m.is, known.r.is)
+
+-- top / bottom < (root + 1)², so top < (top / bottom + 1) · bottom ≤ (root + 1)² · bottom.
+pub mathis_rate_bps-returns-clause-upper {𝓁} : mathis_rate_bps-returns-clause-upper-goal {𝓁}
+mathis_rate_bps-returns-clause-upper known =
+    let root = known.isqrt-root.result in
+    let top = known.top.result in
+    let bottom = known.bottom.result in
+    let some : 0 < bottom = grind only (known.bottom.is, known.r.is, known.requires.timed, known.requires.lossy) in
+    let next : top / bottom + 1 ≤ (root + 1) * (root + 1) = omega only (known.isqrt-root.ensures.value.1) in
+    let scaled : (top / bottom + 1) * bottom ≤ (root + 1) * (root + 1) * bottom = mul-le-mul_right bottom next in
+    grind only (scaled, lt-div-mul-add {a = top} some, known.top.is, known.bottom.is, known.m.is, known.r.is)

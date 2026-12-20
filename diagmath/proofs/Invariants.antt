@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.diagmath.crate.given use max_residual-given
+from Rattle.diagmath.specs.Models use max_residual as largest
+from RattleGenerated.Prelude use max, ◌≡◌
+
+-- Whatever is largest among the samples seen and those still to come is the answer.
+abbrev pub max_residual {𝓁} : max_residual-given {𝓁, _}
+max_residual = record {
+  loop-sample = λ now.
+    max now.worst (largest now.rate now.intercept now.sample-iterator)
+      ≡ largest now.args.rate now.args.intercept now.args.samples.now;
+}

@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# A proved program that uses the library: its verdict is what makes the library's
+# theorems count (a library that builds is not yet a verified program).
+rattle_binary(
+    name = "selfcheck",
+    deps = ["//:diagmath"],
+)

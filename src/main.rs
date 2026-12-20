@@ -2,10 +2,13 @@
 
 mod args;
 mod client;
+mod diag;
+mod diagnose;
 mod model;
 mod monitor;
 mod proto;
 mod report;
+mod selftest;
 mod server;
 mod sys;
 mod tui;
@@ -45,6 +48,7 @@ fn main() -> ExitCode {
             println!("rattcp {}", model::VERSION);
             return ExitCode::SUCCESS;
         }
+        Ok(Parsed::SelfTest) => return ExitCode::from(selftest::run()),
         Err(message) => {
             eprintln!("rattcp: {}", message);
             eprintln!("Try 'rattcp --help'.");
@@ -54,6 +58,8 @@ fn main() -> ExitCode {
 
     let status = if cfg.server {
         server::run(&cfg, signals.as_ref())
+    } else if cfg.diag {
+        diagnose::run(&cfg, signals.as_ref())
     } else {
         client::run(&cfg, signals.as_ref())
     };

@@ -1,0 +1,39 @@
+-- Theorems about the token bucket of specs/Bucket.antt. They are about the model, and
+-- `bucket_step`'s contract in src/lib.rt says that the code computes that model.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, min, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.diagmath.specs.Bucket use
+    bytes_passed, duration, earned, earned_over, passes, refilled, tokens_after
+
+-- The bucket never holds more than its burst size.
+pub tokens_capped : (tokens burst rate dt size : ℕ) → tokens_after tokens burst rate dt size ≤ burst
+tokens_capped tokens burst rate dt size = grind
+
+-- One packet: the bytes that passed, plus the tokens left, are at most the tokens before plus those earned.
+pub step_conserves : (tokens burst rate dt size : ℕ)
+    → cond (passes tokens burst rate dt size) size 0 + tokens_after tokens burst rate dt size
+      ≤ tokens + earned rate dt
+step_conserves tokens burst rate dt size = grind
+
+-- A run of packets passes at most the starting tokens plus what the gaps earned.
+pub run_conserves : (tokens burst rate : ℕ) (run : List (ℕ × ℕ))
+    → bytes_passed tokens burst rate run ≤ tokens + earned_over rate run
+run_conserves tokens burst rate [] = omega
+run_conserves tokens burst rate (p ∷ rest) =
+    omega
+      ( step_conserves tokens burst rate p.0 p.1
+      , run_conserves (tokens_after tokens burst rate p.0 p.1) burst rate rest )
+
+-- Rounding each gap down earns no more than rounding the whole run down.
+pub earned_over_le : (rate : ℕ) (run : List (ℕ × ℕ)) → earned_over rate run ≤ rate * duration run / 1000000
+earned_over_le rate [] = omega
+earned_over_le rate (p ∷ rest) = grind (earned_over_le rate rest)
+
+-- THE BOUND. From any state within the burst, a run that lasts T microseconds passes at most
+-- burst + floor(rate * T / 1,000,000) bytes, whatever the packets' sizes and spacing.
+pub passed_bound : (tokens burst rate : ℕ) (run : List (ℕ × ℕ))
+    → tokens ≤ burst
+    → bytes_passed tokens burst rate run ≤ burst + rate * duration run / 1000000
+passed_bound tokens burst rate run within =
+    omega (within, run_conserves tokens burst rate run, earned_over_le rate run)

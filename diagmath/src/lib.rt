@@ -1,0 +1,106 @@
+//! Proved arithmetic kernels for rattcp's throughput diagnosis.
+//!
+//! Every function here is `#[total]`: for any arguments that meet its `requires`
+//! it cannot overflow, divide by zero, index out of bounds, panic or loop forever,
+//! and it returns a value that meets each `ensures`. Rattle's prover checks that
+//! against the definitions in `specs/Lib.antt`; nothing is checked at run time.
+//!
+//! In a clause an unsigned integer is a natural number (ℕ): `+` and `*` never
+//! wrap, `-` stops at 0 and `/` rounds down.
+
+#![total]
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+mod tests;
+
+/// The increase of a 32-bit kernel counter (such as `tcpi_total_retrans`) between
+/// two readings, when it grew by less than 2^32 and so wrapped at most once.
+pub fn delta_u32(prev: u32, cur: u32) -> u32
+    ensures modular { result ≡ (cur + 2 ^ 32 - prev) % 2 ^ 32 }
+    ensures exact { prev ≤ cur → result ≡ cur - prev }
+    ensures wrapped { cur < prev → result + prev ≡ cur + 2 ^ 32 }
+{
+    cur.wrapping_sub(prev)
+}
+
+/// `part / whole` in parts per million, rounded down: a loss fraction or a share
+/// of time. 0 when `whole` is 0, and 1,000,000 when `part` is not below `whole`.
+pub fn fraction_ppm(part: u64, whole: u64) -> u32
+    ensures empty { whole ≡ 0 → result ≡ 0 }
+    ensures full { 0 < whole → whole ≤ part → result ≡ 1000000 }
+    ensures exact { part < whole → result ≡ part * 1000000 / whole }
+    ensures bounded { result ≤ 1000000 }
+{
+    if whole == 0 {
+        return 0;
+    }
+    if part >= whole {
+        return 1_000_000;
+    }
+    let scaled = (part as u128) * 1_000_000;
+    let quotient = scaled / (whole as u128);
+    prove! { quotient < 1000000 };
+    quotient as u32
+}
+
+/// One packet of `size` bytes arriving `dt_us` microseconds after the last one at
+/// a token bucket that refills at `rate` bytes per second up to `burst` bytes.
+/// Returns the tokens left and whether the packet passed.
+pub fn bucket_step(tokens: u64, burst: u64, rate: u64, dt_us: u64, size: u64) -> (u64, bool)
+    requires { tokens ≤ burst }
+    ensures left { result.0 ≡ specs.tokens_after tokens burst rate dt_us size }
+    ensures verdict { result.1 ≡ specs.passes tokens burst rate dt_us size }
+    ensures capped { result.0 ≤ burst }
+{
+    let earned = (rate as u128) * (dt_us as u128) / 1_000_000;
+    let level = (tokens as u128) + earned;
+    let filled = if level > (burst as u128) { burst } else { level as u64 };
+    if size <= filled {
+        (filled - size, true)
+    } else {
+        (filled, false)
+    }
+}
+
+/// The Mathis model's rate in bits per second, rounded down, for a Reno-like flow:
+/// `8 * MSS / RTT * sqrt(3/2) / sqrt(p)`, with the loss-event probability `p` given
+/// as `events` loss events in `packets` packets. `mss` is in bytes and `rtt_us` in
+/// microseconds. The square of that rate is the exact fraction
+/// `96 * 10^12 * mss^2 * packets / (events * rtt_us^2)`, so the clauses `lower` and
+/// `upper` say that the result is the floor of the real-valued formula, with no
+/// rounding step in between.
+pub fn mathis_rate_bps(mss: u16, rtt_us: u32, events: u32, packets: u64) -> u64
+    requires timed { 0 < rtt_us }
+    requires lossy { 0 < events }
+    requires counted { packets < 2 ^ 40 }
+    ensures lower { result * result * specs.mathis_bottom rtt_us events ≤ specs.mathis_top mss packets }
+    ensures upper { specs.mathis_top mss packets < (result + 1) * (result + 1) * specs.mathis_bottom rtt_us events }
+{
+    let m = mss as u128;
+    let top = 96_000_000_000_000u128 * m * m * (packets as u128);
+    let r = rtt_us as u128;
+    let bottom = (events as u128) * r * r;
+    let root = (top / bottom).isqrt();
+    prove! { root < 2 ^ 64 };
+    root as u64
+}
+
+/// The largest distance of a sample from the line `intercept + rate * t`, in
+/// millionths of a byte so that nothing is rounded. A sample is (time in
+/// microseconds, cumulative bytes); `rate` is in bytes per second.
+pub fn max_residual(samples: &[(u64, u64)], rate: u64, intercept: u64) -> u128
+    requires { rate < 2 ^ 48 }
+    ensures { result ≡ specs.max_residual rate intercept samples.now }
+{
+    let mut worst = 0u128;
+    for sample in samples {
+        let (t, bytes) = *sample;
+        let line = (intercept as u128) * 1_000_000 + (rate as u128) * (t as u128);
+        let off = ((bytes as u128) * 1_000_000).abs_diff(line);
+        if off > worst {
+            worst = off;
+        }
+    }
+    worst
+}
