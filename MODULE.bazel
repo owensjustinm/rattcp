@@ -1,0 +1,9 @@
+"""rattcp as an out-of-tree Bazel module that uses Rattle's rules (pattern: rattle/tests/outside)."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # EDIT THIS: the folder of your Rattle checkout (the one holding MODULE.bazel,
+    # library/ and build/rattle). .bazelrc has this path too.
+    path = "/path/to/rattle-checkout/rattle",
+)

@@ -1,0 +1,3 @@
+# This takes your options for Rattle's folder. EDIT THIS path to match
+# local_path_override in MODULE.bazel.
+try-import /path/to/rattle-checkout/rattle/user.bazelrc

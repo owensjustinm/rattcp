@@ -1,0 +1,254 @@
+//! Shared types: the test configuration, the live counters that workers update,
+//! and the snapshot that the user interface draws.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub const VERSION: &str = "0.1.0";
+pub const DEFAULT_CTL_PORT: u16 = 5100;
+pub const DEFAULT_DATA_PORT: u16 = 5101;
+pub const MAX_STREAMS: usize = 64;
+pub const UDP_HEADER: usize = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UiMode {
+    Auto,
+    Tui,
+    Plain,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub server: bool,
+    pub once: bool,
+    pub host: String,
+    pub ctl_port: u16,
+    pub data_port: u16,
+    pub udp: bool,
+    /// The server sends and the client receives.
+    pub reverse: bool,
+    pub streams: usize,
+    /// Bytes per read or write, or per datagram.
+    pub buflen: usize,
+    /// Requested SO_SNDBUF and SO_RCVBUF in bytes. 0 leaves the system's default.
+    pub window: u32,
+    pub duration: f64,
+    pub interval: f64,
+    /// Bits per second for each stream. 0 is unlimited.
+    pub rate_bps: u64,
+    pub nodelay: bool,
+    /// The IP type of service byte. 0 leaves it alone.
+    pub tos: u32,
+    /// TCP maximum segment size. 0 leaves it alone.
+    pub mss: u32,
+    /// TCP congestion control algorithm. Empty leaves it alone.
+    pub congestion: String,
+    pub ui: UiMode,
+}
+
+impl Config {
+    pub fn new() -> Config {
+        Config {
+            server: false,
+            once: false,
+            host: String::new(),
+            ctl_port: DEFAULT_CTL_PORT,
+            data_port: DEFAULT_DATA_PORT,
+            udp: false,
+            reverse: false,
+            streams: 1,
+            buflen: 0,
+            window: 0,
+            duration: 10.0,
+            interval: 1.0,
+            rate_bps: 0,
+            nodelay: false,
+            tos: 0,
+            mss: 0,
+            congestion: String::new(),
+            ui: UiMode::Auto,
+        }
+    }
+}
+
+/// One stream's counters. Its worker writes them and the interface reads them.
+pub struct StreamStat {
+    pub bytes: AtomicU64,
+    pub packets: AtomicU64,
+    /// UDP datagrams that never arrived, as far as the receiver can tell.
+    pub lost: AtomicU64,
+    /// UDP datagrams that arrived after a later one.
+    pub out_of_order: AtomicU64,
+    pub jitter_us: AtomicU64,
+    pub retrans: AtomicU64,
+    /// The congestion window, in segments.
+    pub cwnd: AtomicU64,
+    pub rtt_us: AtomicU64,
+    pub mss: AtomicU64,
+    pub sndbuf: AtomicU64,
+    pub rcvbuf: AtomicU64,
+    pub done: AtomicBool,
+}
+
+impl StreamStat {
+    pub fn new() -> StreamStat {
+        StreamStat {
+            bytes: AtomicU64::new(0),
+            packets: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            out_of_order: AtomicU64::new(0),
+            jitter_us: AtomicU64::new(0),
+            retrans: AtomicU64::new(0),
+            cwnd: AtomicU64::new(0),
+            rtt_us: AtomicU64::new(0),
+            mss: AtomicU64::new(0),
+            sndbuf: AtomicU64::new(0),
+            rcvbuf: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+        }
+    }
+}
+
+/// What one side of a test shares between its threads.
+pub struct Shared {
+    pub stop: AtomicBool,
+    pub streams: Vec<StreamStat>,
+    pub error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    pub fn new(streams: usize) -> Shared {
+        let mut list = Vec::with_capacity(streams);
+        let mut i = 0;
+        while i < streams {
+            list.push(StreamStat::new());
+            i += 1;
+        }
+        Shared { stop: AtomicBool::new(false), streams: list, error: Mutex::new(None) }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Keeps the first error, which is usually the cause of the later ones.
+    pub fn fail(&self, message: String) {
+        let mut slot = self.error.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap().take()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        let mut total: u64 = 0;
+        for stream in self.streams.iter() {
+            total = total.saturating_add(stream.bytes.load(Ordering::Relaxed));
+        }
+        total
+    }
+
+    pub fn all_done(&self) -> bool {
+        for stream in self.streams.iter() {
+            if !stream.done.load(Ordering::Relaxed) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What the far side reports when a test ends.
+#[derive(Clone, Debug)]
+pub struct RemoteResult {
+    pub bytes: u64,
+    pub seconds: f64,
+    pub cpu_pct: f64,
+    pub retrans: u64,
+    pub packets: u64,
+    pub lost: u64,
+    pub out_of_order: u64,
+    pub jitter_us: u64,
+    pub sndbuf: u64,
+    pub rcvbuf: u64,
+}
+
+impl RemoteResult {
+    pub fn new() -> RemoteResult {
+        RemoteResult {
+            bytes: 0,
+            seconds: 0.0,
+            cpu_pct: 0.0,
+            retrans: 0,
+            packets: 0,
+            lost: 0,
+            out_of_order: 0,
+            jitter_us: 0,
+            sndbuf: 0,
+            rcvbuf: 0,
+        }
+    }
+}
+
+/// One stream's row in the interface.
+#[derive(Clone, Debug)]
+pub struct StreamView {
+    pub id: usize,
+    pub bytes: u64,
+    /// Bits per second over the last tick.
+    pub bps: f64,
+    pub retrans: u64,
+    pub cwnd: u64,
+    pub rtt_us: u64,
+    pub packets: u64,
+    pub lost: u64,
+    pub jitter_us: u64,
+    pub done: bool,
+}
+
+/// Everything that one frame of the interface shows. Rates are in bits per second.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    /// "connecting", "running", "finishing" or "done".
+    pub state: &'static str,
+    /// "TX" if this side sends, or "RX".
+    pub role: &'static str,
+    /// "TCP" or "UDP".
+    pub proto: &'static str,
+    pub peer: String,
+    pub buflen: usize,
+    pub window_req: u32,
+    pub sndbuf: u64,
+    pub rcvbuf: u64,
+    pub mss: u64,
+    pub rate_limit_bps: u64,
+    pub elapsed: f64,
+    pub duration: f64,
+    pub total_bytes: u64,
+    pub cur_bps: f64,
+    pub avg_bps: f64,
+    pub peak_bps: f64,
+    pub low_bps: f64,
+    /// One rate per tick, oldest first.
+    pub history: Vec<f64>,
+    pub streams: Vec<StreamView>,
+    pub retrans: u64,
+    pub rtt_us: u64,
+    pub cwnd: u64,
+    pub packets: u64,
+    pub lost: u64,
+    pub out_of_order: u64,
+    pub jitter_us: u64,
+    /// This process's CPU use, as a percentage of one core.
+    pub cpu_pct: f64,
+    pub remote: Option<RemoteResult>,
+    pub note: String,
+}

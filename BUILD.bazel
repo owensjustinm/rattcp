@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# proved = False: no proofs are checked, so none of Rattle's guarantees apply.
+# The TOS/MSS/congestion options call std's raw setsockopt wrappers outside their
+# contracts, which only an unproved build accepts.
+rattle_binary(
+    name = "rattcp",
+    const_eval = True,
+    o3 = True,
+    proved = False,
+    deps = ["@rattle//library/std"],
+)
